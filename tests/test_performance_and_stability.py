@@ -308,7 +308,11 @@ def test_worker_retirement_queue_guard_soft_wrap_highlight_and_batch_non_clobber
         assert switch_elapsed < 0.25  # No 500ms blocking wait()
         blocker.set()
         deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline and (first_worker.isRunning() or "second" not in results):
+        while time.monotonic() < deadline and (
+            first_worker.isRunning()
+            or first_worker in win._workers.retired_workers
+            or "second" not in results
+        ):
             app.processEvents()
             time.sleep(0.02)
         assert results == ["second"]
@@ -385,8 +389,11 @@ def test_audio_source_switcher_table_highlight_sync_and_cache_cleanup(tmp_path: 
             audio_url="https://cdn.invalid/jx.flac",
             quality=q24,
         )
+        called_load: list[str] = []
+        monkeypatch.setattr(win, "_load_candidate_bundle", lambda tr: called_load.append(tr.id))
         win.populate_candidates([t_ne, t_jx])
         win.candidate_table.selectRow(0)
+        called_load.clear()
 
         # Auto-upgraded bundle from NetEase -> JOOX enables integrated quality badge dropdown, note, and syncs left highlight
         bundle = TrackBundle(
@@ -413,8 +420,6 @@ def test_audio_source_switcher_table_highlight_sync_and_cache_cleanup(tmp_path: 
         assert win.candidate_table.currentRow() == 1
 
         # Clicking the counterpart row in the table switches instantaneously without re-calling pipeline
-        called_load: list[str] = []
-        monkeypatch.setattr(win, "_load_candidate_bundle", lambda tr: called_load.append(tr.id))
         win.candidate_table.selectRow(0)
         app.processEvents()
         assert called_load == []
