@@ -344,6 +344,7 @@ def test_temp_icon_pruning_and_update_package_cleanup(tmp_path: Path) -> None:
         is_frozen=True,
         launch_helper=False,
         cleanup_package=True,
+        staging_base=tmp_path,
     )
     assert script.is_file()
     assert not zip_path.exists()

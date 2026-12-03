@@ -277,6 +277,26 @@ def _ps_quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def launch_windows_update_helper(script_path: Path, *, cwd: Path | None = None) -> subprocess.Popen[Any]:
+    """Launch the Windows PowerShell update helper cleanly without console windows or DETACHED_PROCESS conflict."""
+    # Note: combining CREATE_NO_WINDOW with DETACHED_PROCESS causes powershell.exe to exit 0 without running -File.
+    creation_flags = (
+        getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    )
+    ps_exe = shutil.which("powershell.exe") or shutil.which("powershell") or "powershell"
+    work_dir = str(cwd if cwd is not None else script_path.parent.parent)
+    return subprocess.Popen(
+        [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script_path)],
+        cwd=work_dir,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=creation_flags,
+        close_fds=True,
+    )
+
+
 def build_windows_restart_script(
     staging_dir: Path,
     app_root: Path,
@@ -290,8 +310,9 @@ def build_windows_restart_script(
     """Build a PowerShell script that waits for PID exit, atomically swaps updated files, and relaunches."""
     preserve_array = ", ".join(_ps_quote(n.lower()) for n in preserve_names)
     args_literal = ", ".join(_ps_quote(a) for a in (relaunch_args or []))
-    args_stmt = f"$psi.Arguments = (@({args_literal}) -join ' ')" if relaunch_args else ""
+    args_stmt = f"    $psi.Arguments = (@({args_literal}) -join ' ')" if relaunch_args else ""
     cleanup_literal = _ps_quote(str(cleanup_dir)) if cleanup_dir is not None else "''"
+    log_literal = _ps_quote(str(Path(tempfile.gettempdir()) / "music_toolbox_update.log"))
     return "\n".join(
         [
             "$ErrorActionPreference = 'Stop'",
@@ -300,9 +321,10 @@ def build_windows_restart_script(
             f"$appRoot = {_ps_quote(str(app_root))}",
             f"$relaunchExe = {_ps_quote(str(relaunch_exe))}",
             f"$cleanupRoot = {cleanup_literal}",
+            f"$logFile = {log_literal}",
             f"$preserve = @({preserve_array})",
             "function Invoke-WithRetry {",
-            "    param([scriptblock]$Action, [int]$Attempts = 6, [int]$DelayMs = 300)",
+            "    param([scriptblock]$Action, [int]$Attempts = 15, [int]$DelayMs = 400)",
             "    for ($try = 1; $try -le $Attempts; $try++) {",
             "        try {",
             "            & $Action",
@@ -313,49 +335,58 @@ def build_windows_restart_script(
             "        }",
             "    }",
             "}",
-            "for ($i = 0; $i -lt 80; $i++) {",
-            "    if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }",
-            "    Start-Sleep -Milliseconds 250",
-            "}",
-            "Start-Sleep -Milliseconds 350",
-            "Get-ChildItem -LiteralPath $stageRoot -Force | ForEach-Object {",
-            "    if ($preserve -contains $_.Name.ToLower()) { return }",
-            "    $dest = Join-Path $appRoot $_.Name",
-            "    $srcItem = $_.FullName",
-            "    if ($_.PSIsContainer) {",
-            "        if (Test-Path -LiteralPath $dest) {",
-            "            $backup = \"$dest.__mtb_old\"",
-            "            if (Test-Path -LiteralPath $backup) {",
-            "                Remove-Item -LiteralPath $backup -Recurse -Force",
-            "            }",
-            "            Invoke-WithRetry { Move-Item -LiteralPath $dest -Destination $backup -Force }",
-            "            try {",
-            "                Copy-Item -LiteralPath $srcItem -Destination $dest -Recurse -Force",
-            "                Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue",
-            "            } catch {",
-            "                if (-not (Test-Path -LiteralPath $dest) -and (Test-Path -LiteralPath $backup)) {",
-            "                    Move-Item -LiteralPath $backup -Destination $dest -Force -ErrorAction SilentlyContinue",
+            "try {",
+            "    for ($i = 0; $i -lt 80; $i++) {",
+            "        if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }",
+            "        Start-Sleep -Milliseconds 250",
+            "    }",
+            "    Start-Sleep -Milliseconds 350",
+            "    Get-ChildItem -LiteralPath $stageRoot -Force | ForEach-Object {",
+            "        if ($preserve -contains $_.Name.ToLower()) { return }",
+            "        $dest = Join-Path $appRoot $_.Name",
+            "        $srcItem = $_.FullName",
+            "        if ($_.PSIsContainer) {",
+            "            if (Test-Path -LiteralPath $dest) {",
+            "                $backup = \"$dest.__mtb_old\"",
+            "                if (Test-Path -LiteralPath $backup) {",
+            "                    Remove-Item -LiteralPath $backup -Recurse -Force",
             "                }",
-            "                throw",
+            "                Invoke-WithRetry { Move-Item -LiteralPath $dest -Destination $backup -Force }",
+            "                try {",
+            "                    Copy-Item -LiteralPath $srcItem -Destination $dest -Recurse -Force",
+            "                    Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue",
+            "                } catch {",
+            "                    if (-not (Test-Path -LiteralPath $dest) -and (Test-Path -LiteralPath $backup)) {",
+            "                        Move-Item -LiteralPath $backup -Destination $dest -Force -ErrorAction SilentlyContinue",
+            "                    }",
+            "                    throw",
+            "                }",
+            "            } else {",
+            "                Copy-Item -LiteralPath $srcItem -Destination $dest -Recurse -Force",
             "            }",
             "        } else {",
-            "            Copy-Item -LiteralPath $srcItem -Destination $dest -Recurse -Force",
+            "            Invoke-WithRetry { Copy-Item -LiteralPath $srcItem -Destination $dest -Force }",
             "        }",
-            "    } else {",
-            "        Invoke-WithRetry { Copy-Item -LiteralPath $srcItem -Destination $dest -Force }",
             "    }",
-            "}",
-            "$psi = New-Object System.Diagnostics.ProcessStartInfo",
-            "$psi.FileName = $relaunchExe",
-            "$psi.WorkingDirectory = $appRoot",
-            "$psi.UseShellExecute = $false",
-            "$psi.CreateNoWindow = $true",
+            "    foreach ($varName in @('_MEIPASS2', 'PYINSTALLER_RESET_ENVIRONMENT', 'QT_PLUGIN_PATH', 'QML2_IMPORT_PATH')) {",
+            "        Remove-Item -Path \"Env:$varName\" -ErrorAction SilentlyContinue",
+            "    }",
+            "    $psi = New-Object System.Diagnostics.ProcessStartInfo",
+            "    $psi.FileName = $relaunchExe",
+            "    $psi.WorkingDirectory = $appRoot",
+            "    $psi.UseShellExecute = $false",
+            "    $psi.CreateNoWindow = $true",
             args_stmt,
-            "[System.Diagnostics.Process]::Start($psi) | Out-Null",
-            "if ($cleanupRoot -and (Test-Path -LiteralPath $cleanupRoot)) {",
-            "    Remove-Item -LiteralPath $cleanupRoot -Recurse -Force -ErrorAction SilentlyContinue",
-            "} else {",
-            "    Remove-Item -LiteralPath $stageRoot -Recurse -Force -ErrorAction SilentlyContinue",
+            "    [System.Diagnostics.Process]::Start($psi) | Out-Null",
+            "    Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue",
+            "    if ($cleanupRoot -and (Test-Path -LiteralPath $cleanupRoot)) {",
+            "        Remove-Item -LiteralPath $cleanupRoot -Recurse -Force -ErrorAction SilentlyContinue",
+            "    } else {",
+            "        Remove-Item -LiteralPath $stageRoot -Recurse -Force -ErrorAction SilentlyContinue",
+            "    }",
+            "} catch {",
+            "    $_ | Out-String | Set-Content -LiteralPath $logFile -Encoding UTF8",
+            "    throw",
             "}",
         ]
     )
@@ -385,13 +416,16 @@ def install_update_and_restart(
     is_frozen: bool | None = None,
     launch_helper: bool = True,
     cleanup_package: bool = False,
+    staging_base: Path | None = None,
 ) -> Path:
     """Stage downloaded update archive, generate restart helper script, and optionally launch updater."""
     if not package_path.is_file():
         raise FileNotFoundError(f"找不到更新套件: {package_path}")
 
     frozen_flag = bool(getattr(sys, "frozen", False)) if is_frozen is None else bool(is_frozen)
-    staging_parent = Path(tempfile.mkdtemp(prefix="mtb_update_"))
+    staging_parent = Path(
+        tempfile.mkdtemp(prefix="mtb_update_", dir=str(staging_base) if staging_base is not None else None)
+    )
     extract_dir = staging_parent / "extract"
     extract_dir.mkdir(parents=True, exist_ok=True)
 
@@ -443,12 +477,7 @@ def install_update_and_restart(
         script_path.write_text(script_text, encoding="utf-8-sig")
 
         if launch_helper and sys.platform == "win32":
-            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-            subprocess.Popen(
-                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script_path)],
-                creationflags=creation_flags,
-                close_fds=True,
-            )
+            launch_windows_update_helper(script_path, cwd=staging_parent.parent)
         if cleanup_package:
             try:
                 package_path.unlink(missing_ok=True)

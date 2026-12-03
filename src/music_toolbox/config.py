@@ -303,6 +303,28 @@ def clear_app_caches(
         removed_total += rem
         freed_total += freed
 
+    if base_tmp.is_dir():
+        for entry in list(base_tmp.glob("mtb_update_*")):
+            if not entry.is_dir():
+                continue
+            try:
+                sub_files = [p for p in entry.rglob("*") if p.is_file()]
+                sub_bytes = sum(p.stat().st_size for p in sub_files)
+                shutil.rmtree(entry, ignore_errors=False)
+                removed_total += max(1, len(sub_files))
+                freed_total += sub_bytes
+            except Exception:
+                continue
+        upd_log = base_tmp / "music_toolbox_update.log"
+        if upd_log.is_file():
+            try:
+                size = upd_log.stat().st_size
+                upd_log.unlink(missing_ok=True)
+                removed_total += 1
+                freed_total += size
+            except Exception:
+                pass
+
     if include_lddc:
         try:
             from LDDC.common.data.cache import cache as lddc_cache

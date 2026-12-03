@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-import os
-import subprocess
 import sys
+import time
 import tomllib
 import zipfile
 from pathlib import Path
@@ -24,6 +23,7 @@ from music_toolbox.updater import (
     download_update_asset,
     install_update_and_restart,
     is_newer_version,
+    launch_windows_update_helper,
     normalize_github_repo,
     resolve_update_repo,
 )
@@ -120,7 +120,13 @@ def test_check_download_sha256_and_staging_script(tmp_path: Path) -> None:
 
     app_root = tmp_path / "installed_app"
     app_root.mkdir()
-    script_path = install_update_and_restart(dl_path, app_root=app_root, is_frozen=True, launch_helper=False)
+    script_path = install_update_and_restart(
+        dl_path,
+        app_root=app_root,
+        is_frozen=True,
+        launch_helper=False,
+        staging_base=tmp_path,
+    )
     assert script_path.is_file()
     script_txt = script_path.read_text(encoding="utf-8-sig")
     assert "MusicToolBox.exe" in script_txt
@@ -165,7 +171,13 @@ def test_source_mode_rejects_frozen_binary_zip(tmp_path: Path) -> None:
         zf.writestr("MusicToolBox/_internal/python312.dll", b"DLL")
 
     with pytest.raises(ValueError, match="git pull"):
-        install_update_and_restart(pkg, app_root=tmp_path / "repo", is_frozen=False, launch_helper=False)
+        install_update_and_restart(
+            pkg,
+            app_root=tmp_path / "repo",
+            is_frozen=False,
+            launch_helper=False,
+            staging_base=tmp_path,
+        )
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell swap test")
@@ -187,23 +199,31 @@ def test_windows_restart_script_replaces_internal_dir_without_nesting(tmp_path: 
     (stage_root / "LICENSE").write_bytes(b"GPL3")
     (stage_root / "settings.json").write_text('{"overwrite": "must_not_happen"}', encoding="utf-8")
 
+    relaunch_marker = tmp_path / "relaunch_ok.txt"
     script_text = build_windows_restart_script(
         stage_root,
         app_root,
         pid=99999999,
-        relaunch_exe=Path(os.environ["COMSPEC"]),
-        relaunch_args=["/c", "exit", "0"],
+        relaunch_exe=Path(sys.executable),
+        relaunch_args=[
+            "-c",
+            f"\"import pathlib; pathlib.Path(r'{relaunch_marker}').write_text('RELAUNCHED', encoding='utf-8')\"",
+        ],
         cleanup_dir=staging_parent,
     )
     script_path = staging_parent / "apply.ps1"
     script_path.write_text(script_text, encoding="utf-8-sig")
 
-    subprocess.run(
-        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script_path)],
-        check=True,
-        timeout=20,
-    )
+    # Exercise the exact production launcher (CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP + DEVNULL + parent cwd)
+    proc = launch_windows_update_helper(script_path, cwd=tmp_path)
+    assert proc.wait(timeout=20) == 0
 
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline and not relaunch_marker.is_file():
+        time.sleep(0.05)
+
+    assert relaunch_marker.is_file()
+    assert relaunch_marker.read_text(encoding="utf-8") == "RELAUNCHED"
     assert (app_root / "MusicToolBox.exe").read_bytes() == b"NEW_EXE"
     assert (app_root / "_internal" / "new.dll").read_bytes() == b"NEW_DLL"
     assert not (app_root / "_internal" / "old.dll").exists()
