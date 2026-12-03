@@ -412,6 +412,18 @@ def resolve_effective_accent(
     return resolve_theme_palette(is_dark=is_dark, preset=preset).accent
 
 
+def _prune_icon_cache_dir(cache_dir: Path, max_files: int = 64) -> None:
+    try:
+        pngs = [p for p in cache_dir.iterdir() if p.is_file() and p.suffix.lower() == ".png"]
+        if len(pngs) <= max_files:
+            return
+        pngs.sort(key=lambda p: p.stat().st_mtime)
+        for stale in pngs[: len(pngs) - max_files]:
+            stale.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 @lru_cache(maxsize=64)
 def _qss_icon_url(kind: str, color_hex: str) -> str:
     """Render and cache a smooth antialiased QSS sub-control icon via QImage/QPainter."""
@@ -458,6 +470,7 @@ def _qss_icon_url(kind: str, color_hex: str) -> str:
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         ).save(str(path), "PNG")
+        _prune_icon_cache_dir(cache_dir, max_files=64)
     return path.as_posix()
 
 

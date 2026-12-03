@@ -1,0 +1,686 @@
+"""Inspector controller: track metadata editor, tag diff, audio preview sync, cover art, and lyrics tools."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6.QtCore import QEasingCurve, QRectF, QVariantAnimation, Qt
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap, QTextCharFormat, QTextCursor
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QTextEdit
+
+from ..audio_player import format_mmss
+from ..lyrics_service import (
+    find_active_lyric_line_from_index,
+    parse_lyric_timestamps,
+    reformat_lyric_result,
+    shift_lddc_lyrics,
+    shift_lrc_timestamps,
+)
+from ..models import CoverArt, LyricResult, LyricsStyle, TrackBundle
+from ..tagger import load_cover_from_file, sanitize_filename
+from .dialogs import CoverLightboxDialog
+from .icons import make_icon
+from .theme import lyric_highlight_colors
+
+
+class _InspectorMixin:
+    """Right-side track detail editor, live preview playback sync, cover actions, and lyrics editor."""
+
+    def apply_bundle_to_ui(self, bundle: TrackBundle, *, apply_cover: bool = True) -> None:
+        """Populate right-side preview, metadata inputs, cover, quality badge, and lyrics."""
+        self._suppress_editor_sync = True
+        self._current_bundle = bundle
+        self._original_meta = dict(bundle.original_meta) if bundle.local_audio_path is not None else {}
+        t = bundle.selected_track
+        self.title_edit.setText(t.name)
+        self.artist_edit.setText(t.artist_str)
+        self.album_edit.setText(t.album)
+        self.track_num_edit.setText(self._original_meta.get("track_number", ""))
+        self.year_edit.setText(self._original_meta.get("year", ""))
+        self.album_artist_edit.setText(self._original_meta.get("album_artist", ""))
+
+        if apply_cover:
+            self._set_cover(bundle.cover)
+        self._refresh_quality_badge(bundle)
+        note = bundle.selection_note.strip()
+        show_note = bool(note) and (
+            (bundle.local_quality is None and bundle.selected_track.quality is None)
+            or any(k in note for k in ("失敗", "警告", "錯誤", "未能", "找不到"))
+        )
+        self.selection_note_label.setText(note if show_note else "")
+        self.selection_note_label.setVisible(show_note)
+
+        self._populate_lyric_candidates(bundle.lyric_candidates, bundle.lyrics)
+        self._highlight_lyric_line(None)
+        if bundle.local_audio_path is not None:
+            dur = bundle.local_quality.duration_sec if bundle.local_quality else None
+            self._update_preview_source(str(bundle.local_audio_path), dur)
+        else:
+            dur = bundle.selected_track.quality.duration_sec if bundle.selected_track.quality else None
+            self._update_preview_source(bundle.selected_track.audio_url or "", dur)
+        self._suppress_editor_sync = False
+        self.refetch_lyrics_btn.setEnabled(bool(self.title_edit.text().strip()))
+        self._refresh_tag_diff()
+        self._update_export_enabled()
+        self.status_label.setText("已備妥")
+
+    def _refresh_tag_diff(self) -> None:
+        if self._mode in ("gd", "queue") or not self._original_meta:
+            for ed in (
+                self.title_edit,
+                self.artist_edit,
+                self.album_edit,
+                self.track_num_edit,
+                self.year_edit,
+                self.album_artist_edit,
+            ):
+                self._set_widget_prop(ed, "fieldChanged", "false")
+            self.tag_diff_label.setVisible(False)
+            self.tag_diff_label.setText("")
+            return
+
+        pairs = (
+            ("歌名", self.title_edit, self._original_meta.get("title", "")),
+            ("歌手", self.artist_edit, self._original_meta.get("artist", "")),
+            ("專輯", self.album_edit, self._original_meta.get("album", "")),
+            ("曲目", self.track_num_edit, self._original_meta.get("track_number", "")),
+            ("年份", self.year_edit, self._original_meta.get("year", "")),
+            ("專歌", self.album_artist_edit, self._original_meta.get("album_artist", "")),
+        )
+        diffs: list[str] = []
+        for label, widget, old_val in pairs:
+            new_val = widget.text().strip()
+            changed = bool(new_val and new_val != old_val)
+            self._set_widget_prop(widget, "fieldChanged", "true" if changed else "false")
+            if changed:
+                diffs.append(f"{label} {old_val or '(空)'}→{new_val}")
+
+        if self._current_cover is not None:
+            diffs.append("取代封面" if self._original_meta.get("has_cover") else "+封面")
+        if self.lyrics_edit.toPlainText().strip():
+            diffs.append("更新歌詞" if self._original_meta.get("has_lyrics") else "+歌詞")
+
+        self.tag_diff_label.setText("標籤變更：" + " · ".join(diffs) if diffs else "")
+        self.tag_diff_label.setVisible(bool(diffs))
+
+    def _refresh_quality_badge(self, bundle: TrackBundle) -> None:
+        if bundle.local_quality is not None:
+            q = bundle.local_quality
+            state = "hi_res" if q.is_24bit_lossless else "standard"
+            self.quality_badge.setText(f"本地音質：{q.quality_label()}")
+        else:
+            q = bundle.selected_track.quality
+            if q is None:
+                state = "neutral"
+                self.quality_badge.setText("無法取得音訊串流")
+            elif q.is_24bit_lossless:
+                state = "hi_res"
+                detail = q.quality_label().replace("24-bit FLAC · ", "")
+                self.quality_badge.setText(f"24-bit 無損 · {detail} ({bundle.selected_track.source_label})")
+            else:
+                state = "standard"
+                suffix = " · 需 24-bit" if self.settings.strict_24bit_only else ""
+                self.quality_badge.setText(f"{q.quality_label()} ({bundle.selected_track.source_label}){suffix}")
+
+        self.quality_badge.setToolTip(self.quality_badge.text())
+        self._set_widget_prop(self.quality_badge, "qualityState", state)
+        self._update_export_enabled()
+
+    def _update_export_enabled(self) -> None:
+        if self._mode == "queue":
+            enabled = False
+        elif self._mode == "batch":
+            enabled = any(it.checked for it in self._batch_items)
+        elif self._current_bundle is None:
+            enabled = False
+        elif self._current_bundle.local_audio_path is not None:
+            enabled = self._current_bundle.local_audio_path.is_file()
+        else:
+            q = self._current_bundle.selected_track.quality
+            enabled = bool(
+                self._current_bundle.selected_track.audio_url
+                and q is not None
+                and (not self.settings.strict_24bit_only or q.is_24bit_lossless)
+            )
+        self.export_btn.setEnabled(enabled)
+
+    # --- Audio Preview Bar & Live Sync Highlight ---
+
+    def _invalidate_lyric_ts_cache(self) -> None:
+        self._lyric_ts_cache = None
+
+    def _on_lyrics_text_changed(self) -> None:
+        self._invalidate_lyric_ts_cache()
+        self._on_editor_field_changed()
+
+    def _sync_copy_url_visibility(self) -> None:
+        is_http = self._mode == "gd" and self._preview_source.startswith(("http://", "https://"))
+        self.copy_url_btn.setVisible(is_http)
+        self.copy_url_btn.setEnabled(is_http)
+
+    def _update_preview_source(self, source: str, duration_sec: float | None = None) -> None:
+        clean_src = source.strip()
+        if clean_src == self._preview_source and self.audio_player.state != "stopped":
+            if duration_sec and duration_sec > 0:
+                self._preview_duration = float(duration_sec)
+            self._sync_copy_url_visibility()
+            return
+        if clean_src != self._preview_source and self.audio_player.state != "stopped":
+            self.audio_player.stop()
+        self._preview_source = clean_src
+        self._preview_duration = float(duration_sec) if duration_sec and duration_sec > 0 else 0.0
+        self._reset_preview_controls(has_src=bool(self._preview_source))
+        self._sync_copy_url_visibility()
+
+    def _reset_preview_controls(self, *, has_src: bool) -> None:
+        self.preview_play_btn.setText("試聽")
+        self.preview_play_btn.setIcon(make_icon("play", self._palette.text, size=12))
+        self.preview_play_btn.setEnabled(has_src)
+        self.preview_stop_btn.setEnabled(False)
+        self.preview_slider.setEnabled(False)
+        self.preview_slider.blockSignals(True)
+        self.preview_slider.setValue(0)
+        self.preview_slider.blockSignals(False)
+        self.preview_time_label.setText(f"00:00 / {format_mmss(self._preview_duration)}")
+
+    def _toggle_preview_play(self) -> None:
+        if not self._preview_source:
+            return
+        state = self.audio_player.state
+        if state == "playing":
+            self.audio_player.pause()
+        elif state == "paused":
+            self.audio_player.resume()
+        else:
+            self.audio_player.set_volume(self.preview_volume_slider.value() / 100.0)
+            self.audio_player.play(self._preview_source)
+
+    def _on_preview_state_changed(self, state: str) -> None:
+        if state == "playing":
+            self.preview_play_btn.setText("暫停")
+            self.preview_play_btn.setIcon(make_icon("pause", self._palette.text, size=12))
+            self.preview_stop_btn.setEnabled(True)
+            self.preview_slider.setEnabled(True)
+        elif state == "paused":
+            self.preview_play_btn.setText("繼續")
+            self.preview_play_btn.setIcon(make_icon("play", self._palette.text, size=12))
+            self.preview_stop_btn.setEnabled(True)
+            self.preview_slider.setEnabled(True)
+        else:
+            self._reset_preview_controls(has_src=bool(self._preview_source))
+            self._highlight_lyric_line(None)
+
+    def _on_preview_position_changed(self, pos_sec: float, dur_sec: float) -> None:
+        if dur_sec > 0:
+            self._preview_duration = dur_sec
+        dur = self._preview_duration
+        if not self._slider_dragging and dur > 0:
+            ratio = max(0, min(1000, int((pos_sec / dur) * 1000)))
+            self.preview_slider.blockSignals(True)
+            self.preview_slider.setValue(ratio)
+            self.preview_slider.blockSignals(False)
+            self.preview_time_label.setText(f"{format_mmss(pos_sec)} / {format_mmss(dur)}")
+        if self.audio_player.state == "playing" and self.settings.lyrics_style != LyricsStyle.PLAIN_TEXT:
+            if self._lyric_ts_cache is None:
+                self._lyric_ts_cache = parse_lyric_timestamps(self.lyrics_edit.toPlainText())
+            self._highlight_lyric_line(find_active_lyric_line_from_index(self._lyric_ts_cache, pos_sec))
+
+    def _highlight_lyric_line(self, line_idx: int | None) -> None:
+        if line_idx == self._last_highlighted_line:
+            return
+        self._last_highlighted_line = line_idx
+        if line_idx is None:
+            self.lyrics_edit.setExtraSelections([])
+            return
+
+        # Use logical block index (`findBlockByNumber`) so soft-wrapped long lines never drift
+        block = self.lyrics_edit.document().findBlockByNumber(line_idx)
+        if not block.isValid():
+            self.lyrics_edit.setExtraSelections([])
+            return
+
+        bg, fg = lyric_highlight_colors(is_dark=self._is_dark, accent_hex=self._current_accent)
+        sel = QTextEdit.ExtraSelection()
+        fmt = QTextCharFormat()
+        fmt.setBackground(bg)
+        fmt.setForeground(fg)
+        fmt.setProperty(QTextCharFormat.Property.FullWidthSelection, True)
+        sel.format = fmt
+        cursor = QTextCursor(block)
+        sel.cursor = cursor
+        self.lyrics_edit.setExtraSelections([sel])
+
+        if not self.lyrics_edit.hasFocus():
+            rect = self.lyrics_edit.cursorRect(cursor)
+            vp_h = self.lyrics_edit.viewport().height()
+            sb = self.lyrics_edit.verticalScrollBar()
+            if vp_h > 0 and (rect.top() < int(vp_h * 0.22) or rect.bottom() > int(vp_h * 0.72)):
+                target = sb.value() + (rect.center().y() - int(vp_h * 0.38))
+                sb.setValue(max(sb.minimum(), min(sb.maximum(), target)))
+
+    def _on_preview_slider_pressed(self) -> None:
+        self._slider_dragging = True
+
+    def _on_preview_slider_moved(self, value: int) -> None:
+        if self._preview_duration > 0:
+            target = (value / 1000.0) * self._preview_duration
+            self.preview_time_label.setText(f"{format_mmss(target)} / {format_mmss(self._preview_duration)}")
+
+    def _on_preview_slider_released(self) -> None:
+        self._slider_dragging = False
+        if self._preview_duration > 0:
+            self.audio_player.seek((self.preview_slider.value() / 1000.0) * self._preview_duration)
+
+    def _on_preview_error(self, msg: str) -> None:
+        self.status_label.setText(msg)
+        self.toast.show_toast(msg, level="error")
+
+    def _copy_preview_url(self) -> None:
+        if self._preview_source.startswith(("http://", "https://")):
+            cb = QApplication.clipboard()
+            if cb is not None:
+                cb.setText(self._preview_source)
+            self.status_label.setText("已複製試聽連結（含時效性，可貼到瀏覽器或 VLC）")
+            self.toast.show_toast("已複製試聽連結（可貼到瀏覽器或 VLC）", level="info")
+
+    # --- Cover & Lyrics ---
+
+    @staticmethod
+    def _rounded_cover_pixmap(pix: QPixmap, size: int = 128, radius: int = 12) -> QPixmap:
+        dpr = 2
+        scaled = pix.scaled(
+            size * dpr,
+            size * dpr,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        out = QPixmap(scaled.size())
+        out.fill(Qt.GlobalColor.transparent)
+        out.setDevicePixelRatio(float(dpr))
+        w_pt = scaled.width() / dpr
+        h_pt = scaled.height() / dpr
+        painter = QPainter(out)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        path = QPainterPath()
+        path.addRoundedRect(0.0, 0.0, w_pt, h_pt, float(radius), float(radius))
+        painter.setClipPath(path)
+        painter.drawPixmap(
+            QRectF(0.0, 0.0, w_pt, h_pt),
+            scaled,
+            QRectF(0.0, 0.0, float(scaled.width()), float(scaled.height())),
+        )
+        painter.setClipping(False)
+        painter.setPen(QPen(QColor(128, 128, 128, 42), 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(QRectF(0.5, 0.5, w_pt - 1.0, h_pt - 1.0), float(radius), float(radius))
+        painter.end()
+        return out
+
+    def _on_volume_slider_changed(self, value: int) -> None:
+        if value > 0:
+            self._last_nonzero_volume = value
+        self.audio_player.set_volume(value / 100.0)
+        self._update_volume_icon()
+
+    def _toggle_preview_mute(self) -> None:
+        cur = self.preview_volume_slider.value()
+        if cur > 0:
+            self._last_nonzero_volume = cur
+            self.preview_volume_slider.setValue(0)
+        else:
+            self.preview_volume_slider.setValue(max(20, self._last_nonzero_volume))
+
+    def _update_volume_icon(self) -> None:
+        val = self.preview_volume_slider.value()
+        icon_name = "volume_mute" if val <= 0 else ("volume_low" if val < 50 else "volume_high")
+        self.preview_mute_btn.setIcon(make_icon(icon_name, self._palette.muted, size=14))
+
+    def _toggle_more_tags(self, _checked: bool = False, *, animate: bool | None = None) -> None:
+        if self._more_tags_anim is not None:
+            self._more_tags_anim.stop()
+            self._more_tags_anim = None
+
+        show = not self.more_tags_widget.isVisible()
+        self.more_tags_btn.setChecked(show)
+        self.more_tags_btn.setText("進階標籤 ▾" if show else "進階標籤 ▸")
+
+        if not self._should_animate(animate):
+            self.more_tags_widget.setMaximumHeight(16777215)
+            self.more_tags_widget.setVisible(show)
+            return
+
+        anim = QVariantAnimation(self)
+        anim.setDuration(160)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        if show:
+            self.more_tags_widget.setMaximumHeight(0)
+            self.more_tags_widget.setVisible(True)
+            target_h = max(1, self.more_tags_widget.sizeHint().height())
+            anim.setStartValue(0)
+            anim.setEndValue(target_h)
+
+            def _on_expand_done() -> None:
+                if self._more_tags_anim is anim:
+                    self._more_tags_anim = None
+                self.more_tags_widget.setMaximumHeight(16777215)
+
+            anim.finished.connect(_on_expand_done)
+        else:
+            start_h = max(0, self.more_tags_widget.height())
+            anim.setStartValue(start_h)
+            anim.setEndValue(0)
+
+            def _on_collapse_done() -> None:
+                if self._more_tags_anim is anim:
+                    self._more_tags_anim = None
+                self.more_tags_widget.setVisible(False)
+                self.more_tags_widget.setMaximumHeight(16777215)
+
+            anim.finished.connect(_on_collapse_done)
+
+        anim.valueChanged.connect(lambda val: self.more_tags_widget.setMaximumHeight(max(0, int(val))))
+        self._more_tags_anim = anim
+        anim.start()
+
+    def _set_cover(self, cover: CoverArt | None) -> None:
+        self._current_cover = cover
+        has_valid = False
+        if cover is None:
+            self.cover_label.setPixmap(QPixmap())
+            self.cover_label.setText("尚無封面")
+            self.cover_dim_label.setText("—")
+            self.cover_label.setCursor(Qt.CursorShape.ArrowCursor)
+        else:
+            pix = QPixmap()
+            if pix.loadFromData(cover.data):
+                self.cover_label.setPixmap(self._rounded_cover_pixmap(pix, size=self.cover_label.width(), radius=12))
+                self.cover_label.setText("")
+                fmt = cover.mime.split("/")[-1].upper()
+                self.cover_dim_label.setText(f"{cover.width}×{cover.height} {fmt}")
+                self.cover_label.setCursor(Qt.CursorShape.PointingHandCursor)
+                has_valid = True
+            else:
+                self.cover_label.setText("封面載入失敗")
+                self.cover_dim_label.setText("—")
+                self.cover_label.setCursor(Qt.CursorShape.ArrowCursor)
+
+        self.save_cover_btn.setEnabled(has_valid)
+        self._set_widget_prop(self.cover_label, "hasCover", "true" if has_valid else "false")
+        if self.settings.adaptive_accent:
+            self._schedule_adaptive_theme()
+        self._refresh_tag_diff()
+
+    def _open_cover_lightbox(self) -> None:
+        if self._current_cover is None:
+            return
+        CoverLightboxDialog(
+            self._current_cover,
+            self._palette,
+            on_download=self._save_cover_to_file,
+            on_replace=self._pick_local_cover,
+            parent=self,
+        ).exec()
+
+    def _save_cover_to_file(self) -> None:
+        if self._current_cover is None:
+            return
+        mime = self._current_cover.mime.lower()
+        ext = ".png" if "png" in mime else (".webp" if "webp" in mime else ".jpg")
+        stem = sanitize_filename(
+            f"{self.artist_edit.text().strip()} - {self.title_edit.text().strip()}".strip(" -") or "cover"
+        )
+        out_dir = Path(self.settings.output_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        chosen, _ = QFileDialog.getSaveFileName(
+            self,
+            "下載專輯封面",
+            str(out_dir / f"{stem}{ext}"),
+            "圖片檔案 (*.jpg *.jpeg *.png *.webp);;所有檔案 (*.*)",
+        )
+        if not chosen:
+            return
+        dest = Path(chosen)
+        dest.write_bytes(self._current_cover.data)
+        self.status_label.setText(f"已下載封面：{dest.name}")
+        self.toast.show_toast(f"已下載封面：{dest.name}", level="success")
+
+    def _save_lyrics_to_file(self) -> None:
+        text = self.lyrics_edit.toPlainText().strip()
+        if not text:
+            return
+        ext = ".txt" if self.settings.lyrics_style == LyricsStyle.PLAIN_TEXT else ".lrc"
+        stem = sanitize_filename(
+            f"{self.artist_edit.text().strip()} - {self.title_edit.text().strip()}".strip(" -") or "lyrics"
+        )
+        out_dir = Path(self.settings.output_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        chosen, _ = QFileDialog.getSaveFileName(
+            self,
+            "下載歌詞檔案",
+            str(out_dir / f"{stem}{ext}"),
+            "LRC 歌詞 (*.lrc);;純文字 (*.txt);;所有檔案 (*.*)",
+        )
+        if not chosen:
+            return
+        dest = Path(chosen)
+        dest.write_text(text + "\n", encoding="utf-8")
+        self.status_label.setText(f"已下載歌詞：{dest.name}")
+        self.toast.show_toast(f"已下載歌詞：{dest.name}", level="success")
+
+    def _pick_local_cover(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "選擇封面圖片",
+            "",
+            "圖片檔案 (*.jpg *.jpeg *.png *.webp *.bmp)",
+        )
+        if not chosen:
+            return
+        try:
+            cover = load_cover_from_file(Path(chosen))
+            self._set_cover(cover)
+            self._on_editor_field_changed()
+            self.status_label.setText(f"已更換本地封面 ({cover.width}×{cover.height})")
+            self.toast.show_toast("已套用新封面", level="success")
+        except Exception as exc:
+            QMessageBox.warning(self, "讀取封面失敗", str(exc))
+
+    def _update_lyric_type_badge(self, cand: LyricResult | None) -> None:
+        if cand is None:
+            text, state = "尚無歌詞", "neutral"
+        elif cand.is_verbatim:
+            if cand.censor_count == 0 and cand.uncensored_from:
+                text, state = "逐字 · 已還原*", "restored"
+            elif cand.censor_count == 0:
+                text, state = "逐字原文", "verbatim"
+            else:
+                text, state = f"逐字 · 含*遮蔽({cand.censor_count})", "censored"
+        elif cand.censor_count > 0:
+            text, state = f"逐行 · 含*遮蔽({cand.censor_count})", "censored"
+        else:
+            text, state = "逐行原文", "line"
+
+        self.lyric_type_badge.setText(text)
+        self._set_widget_prop(self.lyric_type_badge, "lyricState", state)
+
+    def _populate_lyric_candidates(self, candidates: list[LyricResult], selected: LyricResult | None) -> None:
+        self.lyric_combo.blockSignals(True)
+        self.lyric_combo.clear()
+        for cand in candidates:
+            self.lyric_combo.addItem(cand.display_label(), cand)
+        if selected is not None:
+            for idx in range(self.lyric_combo.count()):
+                if self.lyric_combo.itemData(idx) is selected:
+                    self.lyric_combo.setCurrentIndex(idx)
+                    break
+        self.lyric_combo.blockSignals(False)
+
+        self._update_lyric_type_badge(selected)
+        self._highlight_lyric_line(None)
+        lyr_text = selected.text if selected is not None else ""
+        self.lyrics_edit.setPlainText(lyr_text)
+        self.save_lyrics_btn.setEnabled(bool(lyr_text.strip()))
+        self._sync_offset_controls()
+
+    def _on_lyric_candidate_changed(self, index: int) -> None:
+        cand = self.lyric_combo.itemData(index)
+        if isinstance(cand, LyricResult):
+            self._suppress_editor_sync = True
+            self._update_lyric_type_badge(cand)
+            self._highlight_lyric_line(None)
+            self.lyrics_edit.setPlainText(cand.text)
+            if self._current_bundle is not None:
+                self._current_bundle.lyrics = cand
+            self._suppress_editor_sync = False
+            self._sync_offset_controls()
+            self._refresh_tag_diff()
+            if self._mode == "batch":
+                self._sync_right_pane_to_active_batch_item()
+
+    def _sync_offset_controls(self) -> None:
+        show_offset = self.settings.lyrics_style != LyricsStyle.PLAIN_TEXT
+        has_text = bool(self.lyrics_edit.toPlainText().strip())
+        active = self.lyric_combo.currentData()
+        offset_ms = active.offset_ms if isinstance(active, LyricResult) else 0
+        self.offset_reset_btn.setText("0.0s" if offset_ms == 0 else f"{offset_ms / 1000:+.1f}s")
+        self.offset_segment_group.setVisible(show_offset)
+        for btn in self._offset_widgets:
+            btn.setVisible(show_offset)
+            btn.setEnabled(show_offset and has_text)
+
+    def _shift_active_lyrics(self, delta_ms: int, *, reset: bool = False) -> None:
+        if self.settings.lyrics_style == LyricsStyle.PLAIN_TEXT:
+            return
+        active = self.lyric_combo.currentData()
+        if isinstance(active, LyricResult):
+            actual_delta = (-active.offset_ms) if reset else delta_ms
+            if actual_delta == 0:
+                return
+            active.offset_ms += actual_delta
+            if active.raw_lyrics is not None:
+                active.raw_lyrics = shift_lddc_lyrics(active.raw_lyrics, actual_delta)
+            if active.raw_text:
+                active.raw_text = shift_lrc_timestamps(active.raw_text, actual_delta)
+            title = self.title_edit.text().strip()
+            artist = self.artist_edit.text().strip()
+            album = self.album_edit.text().strip()
+            if active.raw_lyrics is not None or active.raw_text:
+                active.text = reformat_lyric_result(
+                    active,
+                    style=self.settings.lyrics_style,
+                    ms_digits=self.settings.lrc_ms_digits,
+                    title=title,
+                    artist=artist,
+                    album=album,
+                )
+            else:
+                active.text = shift_lrc_timestamps(active.text, actual_delta)
+
+            self._suppress_editor_sync = True
+            self._highlight_lyric_line(None)
+            self.lyrics_edit.setPlainText(active.text)
+            self._suppress_editor_sync = False
+        else:
+            if reset:
+                return
+            cur_text = self.lyrics_edit.toPlainText()
+            if not cur_text.strip():
+                return
+            self._suppress_editor_sync = True
+            self._highlight_lyric_line(None)
+            self.lyrics_edit.setPlainText(shift_lrc_timestamps(cur_text, delta_ms))
+            self._suppress_editor_sync = False
+
+        self._sync_offset_controls()
+        if self._mode == "batch":
+            self._sync_right_pane_to_active_batch_item()
+
+    def _reformat_bundle_candidates(self, bundle: TrackBundle, title: str, artist: str, album: str) -> None:
+        for cand in bundle.lyric_candidates:
+            if cand.raw_lyrics is None and not cand.raw_text:
+                cand.raw_text = cand.text
+            cand.text = reformat_lyric_result(
+                cand,
+                style=self.settings.lyrics_style,
+                ms_digits=self.settings.lrc_ms_digits,
+                title=title,
+                artist=artist,
+                album=album,
+            )
+
+    def _reformat_current_candidates(self) -> None:
+        title = self.title_edit.text().strip()
+        artist = self.artist_edit.text().strip()
+        album = self.album_edit.text().strip()
+
+        if self._current_bundle is not None and self._current_bundle.lyric_candidates:
+            self._reformat_bundle_candidates(self._current_bundle, title, artist, album)
+            active = self.lyric_combo.currentData()
+            if isinstance(active, LyricResult):
+                self._suppress_editor_sync = True
+                self.lyrics_edit.setPlainText(active.text)
+                self._suppress_editor_sync = False
+                if self._mode == "batch":
+                    self._sync_right_pane_to_active_batch_item()
+
+        for item in self._batch_items:
+            if item.bundle is None or item.bundle is self._current_bundle:
+                continue
+            old_text = item.bundle.lyrics.text if item.bundle.lyrics is not None else ""
+            self._reformat_bundle_candidates(
+                item.bundle,
+                item.edited_title or item.bundle.selected_track.name,
+                item.edited_artist or item.bundle.selected_track.artist_str,
+                item.edited_album or item.bundle.selected_track.album,
+            )
+            if item.bundle.lyrics is not None and (not item.edited_lyrics or item.edited_lyrics == old_text):
+                item.edited_lyrics = item.bundle.lyrics.text
+
+    def _on_lyric_style_changed(self, index: int) -> None:
+        style = self.lyric_style_combo.itemData(index)
+        if isinstance(style, LyricsStyle) and style != self.settings.lyrics_style:
+            self._save_persisted_settings(lyrics_style=style)
+            self.pipeline.update_settings(self.settings)
+            self._reformat_current_candidates()
+            self._sync_offset_controls()
+            if style == LyricsStyle.PLAIN_TEXT:
+                self._highlight_lyric_line(None)
+
+    def _refetch_lyrics(self) -> None:
+        title = self.title_edit.text().strip()
+        if not title:
+            return
+        artists = [a.strip() for a in self.artist_edit.text().split("/") if a.strip()]
+        album = self.album_edit.text().strip()
+        duration = None
+        gd_track = None
+        if self._current_bundle is not None:
+            gd_track = self._current_bundle.selected_track
+            if self._current_bundle.local_quality and self._current_bundle.local_quality.duration_sec:
+                duration = self._current_bundle.local_quality.duration_sec
+            elif gd_track.quality and gd_track.quality.duration_sec:
+                duration = gd_track.quality.duration_sec
+
+        self._launch_worker(
+            self.pipeline.refetch_lyrics,
+            title,
+            artists,
+            album,
+            duration,
+            gd_track,
+            on_success=self._on_lyrics_refetched,
+            status_text="正在重新抓取逐字原文歌詞...",
+            use_cancel_callback=True,
+        )
+
+    def _on_lyrics_refetched(self, result: tuple[LyricResult | None, list[LyricResult]]) -> None:
+        best, all_cands = result
+        if self._current_bundle is not None:
+            self._current_bundle.lyrics = best
+            self._current_bundle.lyric_candidates = all_cands
+        self._suppress_editor_sync = True
+        self._populate_lyric_candidates(all_cands, best)
+        self._suppress_editor_sync = False
+        if self._mode == "batch":
+            self._sync_right_pane_to_active_batch_item()
+        self.status_label.setText(f"已更新歌詞：{best.display_label()}" if best is not None else "找不到可用歌詞")

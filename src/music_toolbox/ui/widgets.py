@@ -258,7 +258,7 @@ class TableWithEmptyState(QWidget):
         vbox.addWidget(self.cta_btn, 0, Qt.AlignmentFlag.AlignHCenter)
 
         vbox.addStretch(1)
-        outer.addWidget(inner, 1)
+        outer.addWidget(inner, 8)
         outer.addStretch(1)
         self.stack.addWidget(self.empty_pane)
         self.stack.addWidget(table)
@@ -482,17 +482,20 @@ class TwoLineItemDelegate(QStyledItemDelegate):
         self._muted_color = QColor("#71717A")
         self._dimmed_color = QColor("#9CA3AF")
         self._badge_bg = QColor("#F1F3F5")
+        self._font_px = 12
 
-    def set_palette_colors(self, *, is_dark: bool, muted_hex: str) -> None:
+    def set_palette_colors(self, *, is_dark: bool, muted_hex: str, font_px: int = 12) -> None:
         self._is_dark = is_dark
         self._muted_color = QColor(muted_hex)
         self._dimmed_color = QColor("#6E737D") if is_dark else QColor("#9CA3AF")
         self._badge_bg = QColor("#2C2C2E") if is_dark else QColor("#F1F3F5")
+        self._font_px = 14 if font_px == 14 else 12
 
     def sizeHint(self, option: QStyleOptionViewItem, index: Any) -> QSize:
         base = super().sizeHint(option, index)
         if index.data(ROLE_PRIMARY):
-            return QSize(base.width(), max(52, base.height()))
+            min_h = 56 if self._font_px >= 14 else 52
+            return QSize(base.width(), max(min_h, base.height()))
         return base
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: Any) -> None:
@@ -531,10 +534,10 @@ class TwoLineItemDelegate(QStyledItemDelegate):
             rect = rect.adjusted(badge_sz + 12, 0, 0, 0)
 
         primary_font = QFont(opt.font)
-        primary_font.setPixelSize(12)
+        primary_font.setPixelSize(self._font_px)
         primary_font.setWeight(QFont.Weight.DemiBold)
         sub_font = QFont(opt.font)
-        sub_font.setPixelSize(12)
+        sub_font.setPixelSize(max(12, self._font_px - 1))
 
         if dimmed and not is_selected:
             p_color = self._dimmed_color
@@ -664,7 +667,7 @@ class CommandPaletteDialog(QDialog):
         root.setSpacing(8)
 
         self.filter_edit = QLineEdit()
-        self.filter_edit.setPlaceholderText("輸入指令名稱或快捷鍵...")
+        self.filter_edit.setPlaceholderText("搜尋指令")
         self.filter_edit.setAccessibleName("搜尋指令")
         self.filter_edit.textChanged.connect(self._apply_filter)
         self.filter_edit.installEventFilter(self)
@@ -915,7 +918,7 @@ class DropOverlay(QFrame):
         self._icon_label.setFixedSize(40, 40)
         self._icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        self._title_label = QLabel("放開以匯入檔案")
+        self._title_label = QLabel("放開以載入檔案")
         self._title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._title_label.setStyleSheet("font-size: 16px; font-weight: 700;")
 

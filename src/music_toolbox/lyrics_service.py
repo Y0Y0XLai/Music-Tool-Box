@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import bisect
 import re
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
+import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from difflib import SequenceMatcher
 from typing import Callable
 
@@ -14,7 +17,39 @@ from LDDC.core.api.lyrics import get_lyrics, search
 from LDDC.core.converter.lrc import lyrics_line2str
 
 from .matcher import detect_variant_tokens, strip_benign_edition
-from .models import LyricResult, LyricsStyle
+from .models import DownloadCancelledError, LyricResult, LyricsStyle
+
+_DEFAULT_LDDC_SEARCH = search
+_LDDC_TUNE_LOCK = threading.Lock()
+_LDDC_TUNED = False
+
+
+def _maybe_tune_lddc_clients() -> None:
+    """Extend LDDC httpx Keep-Alive expiry (5s -> 60s) and cap overseas LRCLIB timeout."""
+    global _LDDC_TUNED
+    if _LDDC_TUNED or search is not _DEFAULT_LDDC_SEARCH:
+        return
+    with _LDDC_TUNE_LOCK:
+        if _LDDC_TUNED:
+            return
+        try:
+            import httpx
+            from LDDC.core.api.lyrics import lyrics_api
+
+            if not getattr(lyrics_api, "inited", False):
+                return
+            for src, api in getattr(lyrics_api, "cloud_apis", {}).items():
+                client = getattr(api, "client", None) or getattr(api, "session", None)
+                if isinstance(client, httpx.Client):
+                    transport = getattr(client, "_transport", None)
+                    pool = getattr(transport, "_pool", None)
+                    if pool is not None and hasattr(pool, "_keepalive_expiry"):
+                        pool._keepalive_expiry = 60.0
+                    if src == Source.LRCLIB:
+                        client.timeout = httpx.Timeout(12.0, connect=6.0)
+            _LDDC_TUNED = True
+        except Exception:
+            _LDDC_TUNED = True
 
 _SOURCE_NAMES = {
     Source.QM: "QQ音樂",
@@ -123,13 +158,11 @@ def shift_lddc_lyrics(lyrics: Lyrics, offset_ms: int) -> Lyrics:
     return shifted
 
 
-def find_active_lyric_line(text: str, position_sec: float) -> int | None:
-    """Return 0-based line index matching `position_sec` in synced LRC text, or None."""
+def parse_lyric_timestamps(text: str) -> list[tuple[float, int]]:
+    """Build a sorted index of `(timestamp_sec, logical_line_idx)` for O(log N) live sync lookup."""
     if not text:
-        return None
-    threshold = max(0.0, float(position_sec)) + 0.05
-    active_idx: int | None = None
-    active_sec = -1.0
+        return []
+    entries: list[tuple[float, int]] = []
     for idx, raw_line in enumerate(text.splitlines()):
         stripped = raw_line.strip()
         if not stripped or _META_HEADER_LINE_RE.match(stripped) or _CREDIT_LINE_RE.search(stripped):
@@ -140,11 +173,27 @@ def find_active_lyric_line(text: str, position_sec: float) -> int | None:
         ms_val, _ = _parse_ts_parts(int(m.group(1)), int(m.group(2)), m.group(3))
         if ms_val >= 900 * 60 * 1000:
             continue
-        ts_sec = ms_val / 1000.0
-        if ts_sec <= threshold and ts_sec >= active_sec:
-            active_sec = ts_sec
-            active_idx = idx
-    return active_idx
+        entries.append((ms_val / 1000.0, idx))
+    entries.sort(key=lambda pair: (pair[0], pair[1]))
+    return entries
+
+
+def find_active_lyric_line_from_index(index: list[tuple[float, int]], position_sec: float) -> int | None:
+    """Lookup active logical line index from a pre-parsed timestamp index in O(log N)."""
+    if not index:
+        return None
+    threshold = max(0.0, float(position_sec)) + 0.05
+    pos = bisect.bisect_right(index, (threshold, 10**9))
+    if pos <= 0:
+        return None
+    return index[pos - 1][1]
+
+
+def find_active_lyric_line(text: str, position_sec: float) -> int | None:
+    """Return 0-based line index matching `position_sec` in synced LRC text, or None."""
+    if not text:
+        return None
+    return find_active_lyric_line_from_index(parse_lyric_timestamps(text), position_sec)
 
 
 def parse_line_timestamp_sec(line_text: str) -> float | None:
@@ -565,7 +614,10 @@ def _search_and_fetch_source(
     orig_artist: str,
     orig_album: str,
     min_score: float = 50.0,
+    cancel_event: threading.Event | None = None,
 ) -> list[tuple[Source, LyricResult]]:
+    if cancel_event is not None and cancel_event.is_set():
+        return []
     primary_artist = artists[0] if artists else ""
     keywords: list[str] = []
     if primary_artist:
@@ -576,10 +628,13 @@ def _search_and_fetch_source(
     scored_candidates: list[tuple[float, SongInfo]] = []
 
     for kw in keywords:
+        if cancel_event is not None and cancel_event.is_set():
+            return []
         try:
             results = search(source, kw, SearchType.SONG, page=1)
         except Exception:
             continue
+        _maybe_tune_lddc_clients()
 
         for item in results:
             if not isinstance(item, SongInfo):
@@ -598,6 +653,8 @@ def _search_and_fetch_source(
     fetched: list[tuple[Source, LyricResult]] = []
 
     for sc, song_info in scored_candidates[:2]:
+        if cancel_event is not None and cancel_event.is_set():
+            return fetched
         try:
             lyrics = get_lyrics(song_info)
         except Exception:
@@ -641,8 +698,87 @@ def _search_and_fetch_source(
                 ),
             )
         )
+        # Skip redundant second get_lyrics round-trip once #1 already yields a clean strong match
+        if (is_verbatim and censor_cnt == 0 and sc >= 70.0) or (
+            source == Source.LRCLIB and censor_cnt == 0 and sc >= 60.0
+        ):
+            break
 
     return fetched
+
+
+def _run_source_stage(
+    sources: tuple[Source, ...],
+    *,
+    clean_title: str,
+    artists: list[str],
+    album: str,
+    duration_ms: int | None,
+    style: LyricsStyle,
+    ms_digits: int,
+    orig_title: str,
+    orig_artist: str,
+    orig_album: str,
+    cancel_event: threading.Event | None = None,
+    straggler_grace_sec: float | None = 3.5,
+) -> list[tuple[Source, LyricResult]]:
+    if not sources:
+        return []
+    if cancel_event is not None and cancel_event.is_set():
+        raise DownloadCancelledError("已取消")
+
+    collected: list[tuple[Source, LyricResult]] = []
+    pool = ThreadPoolExecutor(max_workers=len(sources))
+    aborted = False
+    clean_verbatim_at: float | None = None
+    try:
+        pending = {
+            pool.submit(
+                _search_and_fetch_source,
+                src,
+                clean_title,
+                artists,
+                album,
+                duration_ms,
+                style,
+                ms_digits,
+                orig_title,
+                orig_artist,
+                orig_album,
+                50.0,
+                cancel_event,
+            )
+            for src in sources
+        }
+        while pending:
+            if cancel_event is not None and cancel_event.is_set():
+                aborted = True
+                raise DownloadCancelledError("已取消")
+            done, pending = wait(pending, timeout=0.15, return_when=FIRST_COMPLETED)
+            for fut in done:
+                try:
+                    batch = fut.result()
+                except Exception:
+                    continue
+                if batch:
+                    collected.extend(batch)
+                    if clean_verbatim_at is None and any(
+                        res.is_verbatim and res.censor_count == 0 and res.match_score >= 80.0
+                        for _, res in batch
+                    ):
+                        clean_verbatim_at = time.monotonic()
+            if (
+                pending
+                and straggler_grace_sec is not None
+                and clean_verbatim_at is not None
+                and (time.monotonic() - clean_verbatim_at >= straggler_grace_sec)
+            ):
+                aborted = True
+                break
+    finally:
+        pool.shutdown(wait=not aborted, cancel_futures=True)
+
+    return collected
 
 
 def fetch_best_lyrics(
@@ -653,8 +789,12 @@ def fetch_best_lyrics(
     style: LyricsStyle = LyricsStyle.ENHANCED_LRC,
     ms_digits: int = 3,
     gd_fallback_fn: Callable[[], str] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[LyricResult | None, list[LyricResult]]:
-    """Fetch verbatim original-only lyrics via LDDC (with LRCLIB uncensoring); GD fallback only if LDDC fails."""
+    """Fetch verbatim original-only lyrics (with on-demand LRCLIB uncensoring) and GD fallback."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise DownloadCancelledError("已取消")
+
     clean_title = strip_benign_edition(title) or title.strip()
     if not clean_title:
         return None, []
@@ -662,31 +802,47 @@ def fetch_best_lyrics(
     orig_artist = " / ".join(a for a in artists if a)
     duration_ms = int(round(duration_sec * 1000)) if duration_sec else None
 
-    all_sources = (Source.QM, Source.KG, Source.NE, Source.LRCLIB)
-    collected: list[tuple[Source, LyricResult]] = []
+    # Stage 1: query verbatim-capable sources concurrently
+    collected = _run_source_stage(
+        (Source.QM, Source.KG, Source.NE),
+        clean_title=clean_title,
+        artists=artists,
+        album=album,
+        duration_ms=duration_ms,
+        style=style,
+        ms_digits=ms_digits,
+        orig_title=title,
+        orig_artist=orig_artist,
+        orig_album=album,
+        cancel_event=cancel_event,
+        straggler_grace_sec=3.5,
+    )
 
-    with ThreadPoolExecutor(max_workers=len(all_sources)) as pool:
-        futures = {
-            pool.submit(
-                _search_and_fetch_source,
-                src,
-                clean_title,
-                artists,
-                album,
-                duration_ms,
-                style,
-                ms_digits,
-                title,
-                orig_artist,
-                album,
-            ): src
-            for src in all_sources
-        }
-        for fut in as_completed(futures):
-            try:
-                collected.extend(fut.result())
-            except Exception:
-                continue
+    # Stage 2: query overseas LRCLIB only if Stage 1 lacked a clean uncensored verbatim lyric
+    has_clean_verbatim = any(
+        res.is_verbatim and res.censor_count == 0 and res.match_score >= 60.0
+        for _, res in collected
+    )
+    if not has_clean_verbatim:
+        collected.extend(
+            _run_source_stage(
+                (Source.LRCLIB,),
+                clean_title=clean_title,
+                artists=artists,
+                album=album,
+                duration_ms=duration_ms,
+                style=style,
+                ms_digits=ms_digits,
+                orig_title=title,
+                orig_artist=orig_artist,
+                orig_album=album,
+                cancel_event=cancel_event,
+                straggler_grace_sec=None,
+            )
+        )
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise DownloadCancelledError("已取消")
 
     if collected:
         # Pick best uncensored reference (prefer LRCLIB, else any clean high-scoring source)

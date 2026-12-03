@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 import time
 import unicodedata
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
@@ -106,22 +106,36 @@ class GDClient:
         cache_ttl_sec: float = 900.0,
         api_client: httpx.Client | None = None,
         cdn_client: httpx.Client | None = None,
+        max_cache_entries: int = 256,
+        max_cover_entries: int = 32,
     ) -> None:
         self.rate_limiter = RateLimiter(min_interval_sec=min_interval_sec)
         self.cache_ttl_sec = cache_ttl_sec
+        self._max_cache_entries = max(16, int(max_cache_entries))
+        self._max_cover_entries = max(4, int(max_cover_entries))
         self._cache_lock = threading.Lock()
-        self._cache: dict[tuple[Any, ...], tuple[float, Any]] = {}
+        self._cache: OrderedDict[tuple[Any, ...], tuple[float, Any]] = OrderedDict()
+        self._cover_cache: OrderedDict[tuple[Any, ...], tuple[float, CoverArt]] = OrderedDict()
         self._owns_api = api_client is None
         self._owns_cdn = cdn_client is None
+        pool_limits = httpx.Limits(
+            max_connections=20,
+            max_keepalive_connections=10,
+            keepalive_expiry=60.0,
+        )
         self.api_client = api_client or httpx.Client(
             timeout=httpx.Timeout(20.0, connect=10.0),
             headers={"User-Agent": DEFAULT_UA},
             follow_redirects=True,
+            limits=pool_limits,
+            http2=True,
         )
         self.cdn_client = cdn_client or httpx.Client(
             timeout=httpx.Timeout(30.0, connect=10.0),
             headers={"User-Agent": DEFAULT_UA},
             follow_redirects=True,
+            limits=pool_limits,
+            http2=True,
         )
 
     def set_min_interval(self, min_interval_sec: float) -> None:
@@ -133,21 +147,37 @@ class GDClient:
         if self._owns_cdn:
             self.cdn_client.close()
 
+    def _cache_store_for(self, key: tuple[Any, ...]) -> tuple[OrderedDict[tuple[Any, ...], tuple[float, Any]], int]:
+        if key and key[0] == "cover":
+            return self._cover_cache, self._max_cover_entries
+        return self._cache, self._max_cache_entries
+
     def _cache_get(self, key: tuple[Any, ...]) -> Any | None:
         now = time.monotonic()
+        store, _ = self._cache_store_for(key)
         with self._cache_lock:
-            entry = self._cache.get(key)
+            entry = store.get(key)
             if entry is None:
                 return None
             expires_at, val = entry
             if now > expires_at:
-                self._cache.pop(key, None)
+                store.pop(key, None)
                 return None
+            store.move_to_end(key)
             return val
 
     def _cache_set(self, key: tuple[Any, ...], value: Any) -> None:
+        now = time.monotonic()
+        store, cap = self._cache_store_for(key)
         with self._cache_lock:
-            self._cache[key] = (time.monotonic() + self.cache_ttl_sec, value)
+            store[key] = (now + self.cache_ttl_sec, value)
+            store.move_to_end(key)
+            if len(store) > cap:
+                expired = [k for k, (exp, _) in store.items() if now > exp]
+                for k in expired:
+                    store.pop(k, None)
+                while len(store) > cap:
+                    store.popitem(last=False)
 
     def _request_json(
         self,
@@ -164,6 +194,10 @@ class GDClient:
         last_exc: Exception | None = None
         for attempt in range(len(backoffs) + 1):
             self.rate_limiter.acquire(cancel_event=cancel_event, wait_cb=wait_cb)
+            # Re-check cache in case a concurrent caller populated the same key while waiting
+            cached = self._cache_get(cache_key)
+            if cached is not None:
+                return cached
             try:
                 resp = self.api_client.get(GD_API_URL, params=params)
                 if resp.status_code == 503 and attempt < len(backoffs):
@@ -377,7 +411,14 @@ class GDClient:
         )
         return combined
 
-    def get_audio_url(self, source: str, track_id: str, br: int = 999) -> tuple[str, int, int]:
+    def get_audio_url(
+        self,
+        source: str,
+        track_id: str,
+        br: int = 999,
+        cancel_event: threading.Event | None = None,
+        wait_cb: Callable[[float], None] | None = None,
+    ) -> tuple[str, int, int]:
         """Fetch direct stream URL, reported bitrate, and reported byte size from GD API."""
         data = self._request_json(
             {
@@ -385,7 +426,9 @@ class GDClient:
                 "source": source,
                 "id": track_id,
                 "br": br,
-            }
+            },
+            cancel_event=cancel_event,
+            wait_cb=wait_cb,
         )
         if not isinstance(data, dict):
             return "", -1, 0
@@ -402,17 +445,33 @@ class GDClient:
             return "", -1, 0
         return url, actual_br, size
 
-    def probe_track_audio(self, track: GDTrack, br: int = 999) -> GDTrack:
+    def probe_track_audio(
+        self,
+        track: GDTrack,
+        br: int = 999,
+        cancel_event: threading.Event | None = None,
+        wait_cb: Callable[[float], None] | None = None,
+    ) -> GDTrack:
         """Resolve audio URL and verify real FLAC bit depth / sample rate / byte length."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError("已取消")
         cache_key = ("probe", track.source, track.id, br)
         cached = self._cache_get(cache_key)
         if cached is not None:
             url, quality = cached
             return replace(track, audio_url=url, quality=quality)
 
-        url, actual_br, size = self.get_audio_url(track.source, track.id, br=br)
+        url, actual_br, size = self.get_audio_url(
+            track.source,
+            track.id,
+            br=br,
+            cancel_event=cancel_event,
+            wait_cb=wait_cb,
+        )
         if not url:
             return replace(track, audio_url="", quality=None)
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError("已取消")
 
         quality = probe_remote_audio(
             self.cdn_client,
@@ -525,9 +584,13 @@ class GDClient:
 
         upgraded_url = self._upgrade_cover_url(source, base_url)
         art: CoverArt | None = None
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError("已取消")
         if upgraded_url:
             art = self._download_valid_cover(upgraded_url)
         if art is None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelledError("已取消")
             art = self._download_valid_cover(base_url)
 
         if art is not None:

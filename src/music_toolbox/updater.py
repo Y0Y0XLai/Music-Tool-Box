@@ -384,6 +384,7 @@ def install_update_and_restart(
     app_root: Path,
     is_frozen: bool | None = None,
     launch_helper: bool = True,
+    cleanup_package: bool = False,
 ) -> Path:
     """Stage downloaded update archive, generate restart helper script, and optionally launch updater."""
     if not package_path.is_file():
@@ -448,6 +449,14 @@ def install_update_and_restart(
                 creationflags=creation_flags,
                 close_fds=True,
             )
+        if cleanup_package:
+            try:
+                package_path.unlink(missing_ok=True)
+                parent_dir = package_path.parent
+                if parent_dir.name == "music_toolbox_updates" and not any(parent_dir.iterdir()):
+                    parent_dir.rmdir()
+            except Exception:
+                pass
         return script_path
     except Exception:
         shutil.rmtree(staging_parent, ignore_errors=True)

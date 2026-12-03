@@ -358,7 +358,12 @@ class UpdateDialog(QDialog):
         self.dl_status_label.setText("正在解壓縮並準備自動重啟...")
         QApplication.processEvents()
         try:
-            install_update_and_restart(pkg_path, app_root=self._app_root, is_frozen=self._is_frozen)
+            install_update_and_restart(
+                pkg_path,
+                app_root=self._app_root,
+                is_frozen=self._is_frozen,
+                cleanup_package=True,
+            )
         except Exception as exc:
             self._on_download_failed(str(exc) or exc.__class__.__name__)
             return

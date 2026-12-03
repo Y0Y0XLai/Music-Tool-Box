@@ -7,6 +7,7 @@ import re
 import tempfile
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable
 
@@ -191,6 +192,9 @@ class MusicPipeline:
         source_mode: str = "auto",
         expected_artist: str | None = None,
         expected_title: str | None = None,
+        *,
+        cancel_event: threading.Event | None = None,
+        wait_cb: Callable[[float], None] | None = None,
     ) -> list[GDTrack]:
         """Search GD Studio public API and rank accurate matches."""
         if source_mode == "auto":
@@ -199,9 +203,17 @@ class MusicPipeline:
                 count=8,
                 expected_artist=expected_artist,
                 expected_title=expected_title,
+                cancel_event=cancel_event,
+                wait_cb=wait_cb,
             )
 
-        tracks = self.gd_client.search(keyword, source=source_mode, count=10)
+        tracks = self.gd_client.search(
+            keyword,
+            source=source_mode,
+            count=10,
+            cancel_event=cancel_event,
+            wait_cb=wait_cb,
+        )
         for track in tracks:
             score, penalized = score_gd_candidate(
                 keyword,
@@ -219,18 +231,33 @@ class MusicPipeline:
         selected: GDTrack,
         all_candidates: list[GDTrack],
         strict_24bit: bool,
+        *,
+        cancel_event: threading.Event | None = None,
+        wait_cb: Callable[[float], None] | None = None,
     ) -> tuple[GDTrack, list[GDTrack], str]:
         """Probe selected track and one counterpart from each other GD source to pick highest quality same song."""
-        probed_selected = self.gd_client.probe_track_audio(selected, br=999)
+        probed_selected = self.gd_client.probe_track_audio(
+            selected,
+            br=999,
+            cancel_event=cancel_event,
+            wait_cb=wait_cb,
+        )
         probed_list: list[GDTrack] = [probed_selected]
 
         seen_sources = {selected.source}
         for cand in all_candidates:
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelledError("已取消")
             if cand.source in seen_sources:
                 continue
             if not is_same_song(selected, cand):
                 continue
-            probed_cand = self.gd_client.probe_track_audio(cand, br=999)
+            probed_cand = self.gd_client.probe_track_audio(
+                cand,
+                br=999,
+                cancel_event=cancel_event,
+                wait_cb=wait_cb,
+            )
             if probed_cand.audio_url and is_same_song(probed_selected, probed_cand):
                 probed_list.append(probed_cand)
                 seen_sources.add(cand.source)
@@ -282,23 +309,38 @@ class MusicPipeline:
         selected: GDTrack,
         all_candidates: list[GDTrack],
         status_cb: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        wait_cb: Callable[[float], None] | None = None,
     ) -> TrackBundle:
         """Resolve best GD audio version, high-res cover, and LDDC verbatim original lyrics."""
+        cfg = replace(self.settings)
         if status_cb:
             status_cb("正在探測各音源真實音質與檔案大小...")
         best_track, counterparts, note = self.resolve_best_version(
             selected,
             all_candidates,
-            strict_24bit=self.settings.strict_24bit_only,
+            strict_24bit=cfg.strict_24bit_only,
+            cancel_event=cancel_event,
+            wait_cb=wait_cb,
         )
 
         if status_cb:
             status_cb("正在取得高解析封面...")
-        cover = self.gd_client.get_best_cover(best_track.source, best_track.pic_id)
+        cover = self.gd_client.get_best_cover(
+            best_track.source,
+            best_track.pic_id,
+            cancel_event=cancel_event,
+            wait_cb=wait_cb,
+        )
         if cover is None:
             for alt in counterparts:
                 if alt.pic_id and (alt.source != best_track.source or alt.pic_id != best_track.pic_id):
-                    cover = self.gd_client.get_best_cover(alt.source, alt.pic_id)
+                    cover = self.gd_client.get_best_cover(
+                        alt.source,
+                        alt.pic_id,
+                        cancel_event=cancel_event,
+                        wait_cb=wait_cb,
+                    )
                     if cover is not None:
                         break
 
@@ -310,9 +352,15 @@ class MusicPipeline:
             artists=best_track.artists,
             album=best_track.album,
             duration_sec=duration_sec,
-            style=self.settings.lyrics_style,
-            ms_digits=self.settings.lrc_ms_digits,
-            gd_fallback_fn=self._gd_lyric_fallback_factory(best_track, selected),
+            style=cfg.lyrics_style,
+            ms_digits=cfg.lrc_ms_digits,
+            gd_fallback_fn=self._gd_lyric_fallback_factory(
+                best_track,
+                selected,
+                cancel_event=cancel_event,
+                wait_cb=wait_cb,
+            ),
+            cancel_event=cancel_event,
         )
 
         return TrackBundle(
@@ -333,6 +381,9 @@ class MusicPipeline:
         wait_cb: Callable[[float], None] | None = None,
     ) -> TrackBundle:
         """Read local audio technical specs and fetch GD metadata/cover + LDDC verbatim lyrics."""
+        cfg = replace(self.settings)
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError("已取消")
         if status_cb:
             status_cb("正在讀取本地音訊資訊...")
         local_quality, existing_meta = read_local_audio_info(local_path)
@@ -356,13 +407,14 @@ class MusicPipeline:
             artists=artists,
             album=album,
             duration_sec=local_quality.duration_sec,
-            style=self.settings.lyrics_style,
-            ms_digits=self.settings.lrc_ms_digits,
+            style=cfg.lyrics_style,
+            ms_digits=cfg.lrc_ms_digits,
             gd_fallback_fn=self._gd_lyric_fallback_factory(
                 selected,
                 cancel_event=cancel_event,
                 wait_cb=wait_cb,
             ),
+            cancel_event=cancel_event,
         )
 
         return TrackBundle(
@@ -554,10 +606,13 @@ class MusicPipeline:
                     item_cb(idx, item)
 
                 try:
+                    prep_kwargs: dict[str, object] = {"status_cb": status_cb}
+                    if cancel_event is not None:
+                        prep_kwargs["cancel_event"] = cancel_event
                     bundle = self.prepare_gd_bundle(
                         item.track,
                         item.candidates or [item.track],
-                        status_cb=status_cb,
+                        **prep_kwargs,  # type: ignore[arg-type]
                     )
                     if bundle.selected_track.quality is not None:
                         item.quality_text = bundle.selected_track.quality.quality_label()
@@ -709,12 +764,13 @@ class MusicPipeline:
         cancel_event: threading.Event | None = None,
     ) -> tuple[int, int, Path]:
         """Match (if needed) and embed all checked BatchItems into output subfolder or in-place."""
+        cfg = replace(self.settings)
         targets = [(idx, item) for idx, item in enumerate(items) if item.checked]
         total = len(targets)
         out_root = (
-            Path(self.settings.output_dir) / sanitize_filename(folder_name)
+            Path(cfg.output_dir) / sanitize_filename(folder_name)
             if folder_name.strip()
-            else Path(self.settings.output_dir)
+            else Path(cfg.output_dir)
         )
         ok = 0
         failed = 0
@@ -752,12 +808,12 @@ class MusicPipeline:
                 lyrics = item.edited_lyrics
                 cover = item.edited_cover
 
-                if self.settings.local_overwrite_in_place:
+                if cfg.local_overwrite_in_place:
                     dest_path = item.audio_path
                 else:
                     ext = item.audio_path.suffix.lower()
                     rel_dest = format_output_relative_path(
-                        self.settings.filename_template,
+                        cfg.filename_template,
                         title=title,
                         artist=artist,
                         album=album,
@@ -770,7 +826,7 @@ class MusicPipeline:
                     raw_dest.parent.mkdir(parents=True, exist_ok=True)
                     resolved_dest, skipped = resolve_output_conflict(
                         raw_dest,
-                        self.settings.file_conflict_policy,
+                        cfg.file_conflict_policy,
                         used_dests=used_dests,
                     )
                     if skipped or resolved_dest is None:
@@ -796,9 +852,9 @@ class MusicPipeline:
                     track_number=track_number,
                     year=year,
                     album_artist=album_artist,
-                    preserve_original_cover=self.settings.preserve_original_cover,
+                    preserve_original_cover=cfg.preserve_original_cover,
                 )
-                if self.settings.export_sidecar_lrc:
+                if cfg.export_sidecar_lrc:
                     write_sidecar_lrc(dest_path, lyrics)
                 item.output_path = dest_path
                 item.error = ""
@@ -828,17 +884,21 @@ class MusicPipeline:
         album: str,
         duration_sec: float | None,
         gd_track: GDTrack | None = None,
+        *,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[LyricResult | None, list[LyricResult]]:
         """Re-run LDDC verbatim original lyric search using user-edited track info."""
-        fb = self._gd_lyric_fallback_factory(gd_track) if gd_track else None
+        cfg = replace(self.settings)
+        fb = self._gd_lyric_fallback_factory(gd_track, cancel_event=cancel_event) if gd_track else None
         return fetch_best_lyrics(
             title=title,
             artists=artists,
             album=album,
             duration_sec=duration_sec,
-            style=self.settings.lyrics_style,
-            ms_digits=self.settings.lrc_ms_digits,
+            style=cfg.lyrics_style,
+            ms_digits=cfg.lrc_ms_digits,
             gd_fallback_fn=fb,
+            cancel_event=cancel_event,
         )
 
     def _build_output_path(
@@ -851,10 +911,12 @@ class MusicPipeline:
         album: str = "",
         track_number: str = "",
         year: str = "",
+        settings: AppSettings | None = None,
     ) -> Path:
-        out_dir = Path(self.settings.output_dir)
+        cfg = settings or self.settings
+        out_dir = Path(cfg.output_dir)
         rel = format_output_relative_path(
-            self.settings.filename_template,
+            cfg.filename_template,
             title=title,
             artist=artist,
             album=album,
@@ -885,9 +947,10 @@ class MusicPipeline:
         cancel_event: threading.Event | None = None,
     ) -> Path:
         """Download (if GD mode) and atomically embed metadata, cover, and lyrics into one output file."""
+        cfg = replace(self.settings)
         if bundle.local_audio_path is not None:
             src_path = bundle.local_audio_path
-            if self.settings.local_overwrite_in_place:
+            if cfg.local_overwrite_in_place:
                 dest_path = src_path
             else:
                 raw_dest = self._build_output_path(
@@ -898,8 +961,9 @@ class MusicPipeline:
                     album=album,
                     track_number=track_number,
                     year=year,
+                    settings=cfg,
                 )
-                resolved_dest, skipped = resolve_output_conflict(raw_dest, self.settings.file_conflict_policy)
+                resolved_dest, skipped = resolve_output_conflict(raw_dest, cfg.file_conflict_policy)
                 if skipped or resolved_dest is None:
                     raise OutputSkippedError(raw_dest)
                 dest_path = resolved_dest
@@ -916,16 +980,16 @@ class MusicPipeline:
                 track_number=track_number,
                 year=year,
                 album_artist=album_artist,
-                preserve_original_cover=self.settings.preserve_original_cover,
+                preserve_original_cover=cfg.preserve_original_cover,
             )
-            if self.settings.export_sidecar_lrc:
+            if cfg.export_sidecar_lrc:
                 write_sidecar_lrc(out, lyrics)
             return out
 
         track = bundle.selected_track
         if not track.audio_url or track.quality is None:
             raise ValueError("此曲目沒有可下載的音訊串流")
-        if self.settings.strict_24bit_only and not track.quality.is_24bit_lossless:
+        if cfg.strict_24bit_only and not track.quality.is_24bit_lossless:
             raise ValueError(
                 f"已啟用「僅限 24-bit 無損」，但此曲目前僅提供 {track.quality.quality_label()}。"
             )
@@ -939,8 +1003,9 @@ class MusicPipeline:
             album=album,
             track_number=track_number,
             year=year,
+            settings=cfg,
         )
-        resolved_dest, skipped = resolve_output_conflict(raw_dest, self.settings.file_conflict_policy)
+        resolved_dest, skipped = resolve_output_conflict(raw_dest, cfg.file_conflict_policy)
         if skipped or resolved_dest is None:
             raise OutputSkippedError(raw_dest)
         dest_path = resolved_dest
@@ -955,17 +1020,18 @@ class MusicPipeline:
         raw_tmp_path = Path(raw_tmp)
 
         tracker = SpeedTracker()
-        last_speed_emit = [0.0]
+        last_emit = [0.0]
 
         def _wrapped_progress(done_bytes: int, total_bytes: int | None) -> None:
-            if speed_cb:
-                now = time.monotonic()
-                bps = tracker.update(done_bytes, now=now)
-                if now - last_speed_emit[0] >= 0.12:
-                    last_speed_emit[0] = now
+            now = time.monotonic()
+            bps = tracker.update(done_bytes, now=now) if speed_cb else 0.0
+            is_boundary = (done_bytes == 0) or (total_bytes is not None and done_bytes >= total_bytes)
+            if is_boundary or (now - last_emit[0] >= 0.12):
+                last_emit[0] = now
+                if speed_cb:
                     speed_cb(bps)
-            if progress_cb:
-                progress_cb(done_bytes, total_bytes)
+                if progress_cb:
+                    progress_cb(done_bytes, total_bytes)
 
         try:
             if status_cb:
@@ -991,9 +1057,9 @@ class MusicPipeline:
                 track_number=track_number,
                 year=year,
                 album_artist=album_artist,
-                preserve_original_cover=self.settings.preserve_original_cover,
+                preserve_original_cover=cfg.preserve_original_cover,
             )
-            if self.settings.export_sidecar_lrc:
+            if cfg.export_sidecar_lrc:
                 write_sidecar_lrc(out, lyrics)
             return out
         finally:

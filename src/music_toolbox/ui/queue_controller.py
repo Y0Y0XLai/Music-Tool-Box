@@ -1,0 +1,342 @@
+"""Persistent download queue controller with concurrent mutation guards."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QTableWidgetItem
+
+from ..formatting import format_bytes, format_speed
+from ..models import GDQueueItem
+from ..task_store import save_task_queue
+from .widgets import (
+    ROLE_ICON_COLOR,
+    ROLE_ICON_NAME,
+    ROLE_PRIMARY,
+    ROLE_PRIMARY_COLOR,
+    ROLE_PROGRESS,
+    ROLE_SUBTITLE,
+    ROLE_TASK_STATE,
+)
+
+
+def _queue_item_state(item: GDQueueItem) -> str:
+    if item.status.startswith("已完成"):
+        return "done"
+    if item.status.startswith("已跳過"):
+        return "skipped"
+    if item.status in ("處理中...", "下載中..."):
+        return "active"
+    if item.status.startswith("失敗") or item.status == "已取消" or bool(item.error):
+        return "error"
+    return "pending"
+
+
+class _QueueMixin:
+    """Download queue table rendering, persistence, actions, and worker coordination."""
+
+    @staticmethod
+    def _is_hires_queue_item(item: GDQueueItem) -> bool:
+        return "24-bit" in item.quality_text or (
+            item.track.quality is not None and item.track.quality.is_24bit_lossless
+        )
+
+    @staticmethod
+    def _is_flac_queue_item(item: GDQueueItem) -> bool:
+        return ("FLAC" in item.quality_text) or (
+            item.track.quality is not None and item.track.quality.is_flac
+        )
+
+    def _has_pending_queue_items(self) -> bool:
+        return any(_queue_item_state(it) in ("pending", "error", "active") for it in self._gd_queue)
+
+    def _has_failed_queue_items(self) -> bool:
+        return any(_queue_item_state(it) == "error" for it in self._gd_queue)
+
+    def _has_done_queue_items(self) -> bool:
+        return any(_queue_item_state(it) in ("done", "skipped") for it in self._gd_queue)
+
+    def _guard_queue_idle(self) -> bool:
+        if self._workers.is_queue_busy:
+            self.toast.show_toast("佇列下載進行中，請先取消再調整清單", level="info")
+            return False
+        return True
+
+    def _persist_queue(self) -> None:
+        try:
+            save_task_queue(self._gd_queue, path=self._tasks_path)
+        except Exception:
+            pass
+
+    def _refresh_gd_queue_bar(self) -> None:
+        busy = self._workers.is_busy()
+        count = len(self._gd_queue)
+        pending = sum(1 for it in self._gd_queue if _queue_item_state(it) not in ("done", "skipped"))
+        self.queue_mode_btn.set_badge_count(count)
+        self.queue_status_label.setText(f"佇列：{count} 首" if pending == count else f"佇列：{pending} 待載 / {count} 筆")
+        self.queue_add_btn.setEnabled(not busy and bool(self._candidates))
+        self.queue_start_btn.setEnabled(not busy and pending > 0)
+        self.queue_clear_btn.setEnabled(not busy and count > 0)
+        self.queue_view_start_btn.setEnabled(not busy and pending > 0)
+        self.queue_retry_failed_btn.setEnabled(not busy and self._has_failed_queue_items())
+        self.queue_clear_done_btn.setEnabled(not busy and self._has_done_queue_items())
+        self.queue_clear_all_btn.setEnabled(not busy and count > 0)
+        self.queue_view_summary_label.setText(f"{pending} 待載 / {count}")
+
+    def _refresh_queue_table(self) -> None:
+        self.queue_table.setRowCount(len(self._gd_queue))
+        for row, item in enumerate(self._gd_queue):
+            self._update_queue_row(row, item)
+        self.queue_table_wrap.set_empty(len(self._gd_queue) == 0)
+        self._refresh_gd_queue_bar()
+        if self._mode == "queue":
+            self._refresh_filter_bars()
+            self.apply_sidebar_filter(self._queue_filter)
+
+    def _update_queue_row(self, row: int, item: GDQueueItem) -> None:
+        if not (0 <= row < self.queue_table.rowCount()):
+            return
+        pal = self._palette
+        t = item.track
+        is_hires = self._is_hires_queue_item(item)
+        main_item = QTableWidgetItem(t.name)
+        main_item.setData(ROLE_PRIMARY, t.name)
+        main_item.setData(ROLE_SUBTITLE, f"{t.artist_str or '未知歌手'} · {t.source_label}")
+        main_item.setData(ROLE_ICON_NAME, "disc" if is_hires else "music")
+        main_item.setData(ROLE_ICON_COLOR, pal.info if is_hires else pal.muted)
+        self.queue_table.setItem(row, 0, main_item)
+
+        qual_txt = item.quality_text or (format_bytes(item.total_bytes) if item.total_bytes > 0 else "—")
+        self.queue_table.setItem(row, 1, QTableWidgetItem(qual_txt))
+
+        prog_state = _queue_item_state(item)
+        prog_item = QTableWidgetItem(f"{item.progress}%")
+        prog_item.setData(ROLE_PROGRESS, item.progress)
+        prog_item.setData(ROLE_TASK_STATE, prog_state)
+        self.queue_table.setItem(row, 2, prog_item)
+
+        if prog_state == "active":
+            stat_primary = f"{format_speed(item.speed_bps)} · 下載中" if item.speed_bps > 0 else item.status
+            stat_sub = (
+                f"{format_bytes(item.downloaded_bytes)} / {format_bytes(item.total_bytes)}"
+                if (item.downloaded_bytes > 0 and item.total_bytes > 0)
+                else "正在解析音訊串流"
+            )
+            stat_color = pal.info
+        elif prog_state == "done":
+            stat_primary = "已完成"
+            stat_sub = item.output_path.name if item.output_path is not None else ""
+            stat_color = pal.success
+        elif prog_state == "error":
+            stat_primary = "已取消" if item.status == "已取消" else "失敗"
+            stat_sub = item.error or item.status.replace("失敗：", "")
+            stat_color = pal.error
+        elif prog_state == "skipped":
+            stat_primary = "已跳過"
+            stat_sub = item.output_path.name if item.output_path is not None else "檔案已存在"
+            stat_color = pal.warning
+        else:
+            stat_primary = "等待中"
+            stat_sub = ""
+            stat_color = pal.muted
+
+        stat_item = QTableWidgetItem(stat_primary)
+        stat_item.setData(ROLE_PRIMARY, stat_primary)
+        stat_item.setData(ROLE_PRIMARY_COLOR, stat_color)
+        stat_item.setData(ROLE_SUBTITLE, stat_sub)
+        self.queue_table.setItem(row, 3, stat_item)
+        self.queue_table.setItem(row, 4, QTableWidgetItem(item.created_at))
+
+    def _add_selected_to_gd_queue(self, explicit_rows: list[int] | None = None) -> None:
+        if not self._guard_queue_idle():
+            return
+        rows = explicit_rows if explicit_rows is not None else self._selected_candidate_rows()
+        if not rows:
+            return
+        existing_keys = {(it.track.source, it.track.id) for it in self._gd_queue}
+        added = 0
+        for r in rows:
+            t = self._candidates[r]
+            key = (t.source, t.id)
+            if key in existing_keys:
+                continue
+            existing_keys.add(key)
+            self._gd_queue.append(GDQueueItem(track=t, candidates=list(self._candidates)))
+            added += 1
+        if added == 0:
+            self.toast.show_toast("所選曲目已在下載佇列中", level="info")
+            return
+        self._persist_queue()
+        self._refresh_queue_table()
+        msg = f"已加入 {added} 首至下載佇列（共 {len(self._gd_queue)} 首）"
+        self.status_label.setText(msg)
+        self.toast.show_toast(msg, level="success")
+
+    def _confirm_clear_gd_queue(self) -> None:
+        if not self._gd_queue or not self._guard_queue_idle():
+            return
+        ans = QMessageBox.question(
+            self,
+            "確認清空佇列",
+            f"確定清空全部 {len(self._gd_queue)} 筆下載佇列與紀錄？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            self._clear_gd_queue()
+
+    def _clear_gd_queue(self) -> None:
+        if not self._guard_queue_idle():
+            return
+        self._gd_queue.clear()
+        self._persist_queue()
+        self._refresh_queue_table()
+        self.status_label.setText("已清空下載佇列")
+        self.toast.show_toast("已清空下載佇列", level="info")
+
+    def _clear_completed_gd_queue(self) -> None:
+        if not self._guard_queue_idle():
+            return
+        before = len(self._gd_queue)
+        self._gd_queue = [it for it in self._gd_queue if _queue_item_state(it) not in ("done", "skipped")]
+        removed = before - len(self._gd_queue)
+        self._persist_queue()
+        self._refresh_queue_table()
+        if removed:
+            self.toast.show_toast(f"已移除 {removed} 筆已完成任務", level="info")
+
+    def _start_queue_worker(self, status_text: str, *, only_indices: set[int] | None = None) -> None:
+        self.audio_player.stop_sync()
+        kwargs: dict[str, Any] = {}
+        if only_indices is not None:
+            kwargs["only_indices"] = only_indices
+        self._launch_worker(
+            self.pipeline.run_gd_queue_export,
+            self._gd_queue,
+            on_success=self._on_gd_queue_finished,
+            status_text=status_text,
+            use_worker_callbacks=True,
+            use_item_callback=True,
+            use_speed_callback=True,
+            is_queue_job=True,
+            **kwargs,
+        )
+
+    def _retry_failed_queue_items(self) -> None:
+        if not self._guard_queue_idle():
+            return
+        indices = {idx for idx, it in enumerate(self._gd_queue) if _queue_item_state(it) == "error"}
+        if not indices:
+            return
+        for idx in indices:
+            self._gd_queue[idx].status = "待下載"
+            self._gd_queue[idx].error = ""
+            self._gd_queue[idx].progress = 0
+        self._refresh_queue_table()
+        self._start_queue_worker(f"正在重試 {len(indices)} 筆失敗佇列任務...", only_indices=indices)
+
+    def _trigger_gd_queue_download(self) -> None:
+        if not self._has_pending_queue_items() or not self._guard_queue_idle():
+            return
+        pending_count = sum(1 for it in self._gd_queue if _queue_item_state(it) not in ("done", "skipped"))
+        self._start_queue_worker(f"正在執行 GD 佇列下載 ({pending_count} 首)...")
+
+    def _on_queue_row_double_clicked(self, row: int, _col: int) -> None:
+        if not (0 <= row < len(self._gd_queue)):
+            return
+        item = self._gd_queue[row]
+        if item.output_path is not None and item.output_path.exists():
+            self._reveal_in_explorer(item.output_path)
+        elif _queue_item_state(item) in ("pending", "error"):
+            if not self._guard_queue_idle():
+                return
+            item.status = "待下載"
+            item.error = ""
+            item.progress = 0
+            self._update_queue_row(row, item)
+            self._start_queue_worker(f"正在下載：{item.track.name}...", only_indices={row})
+
+    def _remove_queue_row(self, row: int) -> None:
+        if not self._guard_queue_idle():
+            return
+        if 0 <= row < len(self._gd_queue):
+            del self._gd_queue[row]
+            self._persist_queue()
+            self._refresh_queue_table()
+
+    def _move_queue_row(self, row: int, delta: int) -> None:
+        if not self._guard_queue_idle():
+            return
+        target = row + delta
+        if not (0 <= row < len(self._gd_queue) and 0 <= target < len(self._gd_queue)):
+            return
+        self._gd_queue[row], self._gd_queue[target] = self._gd_queue[target], self._gd_queue[row]
+        self._persist_queue()
+        self._refresh_queue_table()
+        self.queue_table.selectRow(target)
+
+    def _on_queue_context_menu(self, pos: Any) -> None:
+        row = self.queue_table.rowAt(pos.y())
+        if not (0 <= row < len(self._gd_queue)):
+            return
+        item = self._gd_queue[row]
+        queue_busy = self._workers.is_queue_busy
+        menu = QMenu(self)
+        act_retry = menu.addAction("立即下載 / 重試此任務")
+        act_retry.setEnabled(not queue_busy)
+        act_reveal = menu.addAction("在檔案總管中顯示") if (item.output_path and item.output_path.exists()) else None
+        act_copy = menu.addAction("複製「歌手 - 歌名」")
+        menu.addSeparator()
+        act_up = menu.addAction("上移一項") if row > 0 else None
+        if act_up is not None:
+            act_up.setEnabled(not queue_busy)
+        act_down = menu.addAction("下移一項") if row < len(self._gd_queue) - 1 else None
+        if act_down is not None:
+            act_down.setEnabled(not queue_busy)
+        act_remove = menu.addAction("從佇列移除")
+        act_remove.setEnabled(not queue_busy)
+
+        chosen = menu.exec(self.queue_table.viewport().mapToGlobal(pos))
+        if chosen is None:
+            return
+        if chosen == act_retry:
+            if not self._guard_queue_idle():
+                return
+            item.status = "待下載"
+            item.error = ""
+            item.progress = 0
+            self._update_queue_row(row, item)
+            self._start_queue_worker(f"正在下載：{item.track.name}...", only_indices={row})
+        elif act_reveal is not None and chosen == act_reveal and item.output_path is not None:
+            self._reveal_in_explorer(item.output_path)
+        elif chosen == act_copy:
+            cb = QApplication.clipboard()
+            if cb is not None:
+                cb.setText(f"{item.track.artist_str} - {item.track.name}".strip(" -"))
+            self.toast.show_toast(f"已複製：{item.track.artist_str} - {item.track.name}")
+        elif act_up is not None and chosen == act_up:
+            self._move_queue_row(row, -1)
+        elif act_down is not None and chosen == act_down:
+            self._move_queue_row(row, 1)
+        elif chosen == act_remove:
+            self._remove_queue_row(row)
+
+    def _on_gd_queue_item_updated(self, idx: int, item: GDQueueItem) -> None:
+        self._update_queue_row(idx, item)
+        self._refresh_gd_queue_bar()
+        self.queue_status_label.setText(f"佇列：{idx + 1}/{len(self._gd_queue)} 首")
+        self.status_label.setText(f"佇列 ({idx + 1}/{len(self._gd_queue)})：{item.track.name} — {item.status}")
+        if _queue_item_state(item) in ("done", "error", "skipped"):
+            self._persist_queue()
+            if self._mode == "queue":
+                self._refresh_filter_bars()
+
+    def _on_gd_queue_finished(self, summary: tuple[int, int]) -> None:
+        ok, failed = summary
+        self._persist_queue()
+        self._refresh_queue_table()
+        msg = f"佇列下載完成：成功 {ok} 首，失敗 {failed} 首"
+        self.status_label.setText(msg)
+        self.toast.show_toast(msg, level="success" if failed == 0 else "warning")
+        self._notify_tray("佇列下載完成", msg)
+        if ok > 0 and self.settings.auto_open_output_on_complete:
+            self._open_output_dir()

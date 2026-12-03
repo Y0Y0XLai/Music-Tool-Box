@@ -100,17 +100,34 @@ class AudioPreviewPlayer(QObject):
     _mfplay_lib: Any = None
     _mfplay_checked: bool = False
 
-    def __init__(self, parent: QObject | None = None) -> None:
+    def __init__(
+        self,
+        parent: QObject | None = None,
+        *,
+        loading_timeout_sec: float = 12.0,
+    ) -> None:
         super().__init__(parent)
         self._state = "stopped"
         self._duration_sec = 0.0
         self._volume = 0.8
         self._muted = False
+        self._loading_timeout_sec = max(0.1, float(loading_timeout_sec))
 
         self._lock = threading.Lock()
         self._load_seq = 0
         self._cmd_queue: queue.Queue[tuple[Any, ...]] = queue.Queue()
         self._worker_thread: threading.Thread | None = None
+
+    @classmethod
+    def has_audio_output_device(cls) -> bool:
+        """Return True when Windows reports at least one active audio output device."""
+        if sys.platform != "win32":
+            return False
+        try:
+            winmm = ctypes.windll.winmm
+            return int(winmm.waveOutGetNumDevs()) > 0
+        except Exception:
+            return False
 
     @classmethod
     def is_available(cls) -> bool:
@@ -165,6 +182,12 @@ class AudioPreviewPlayer(QObject):
             return
         if not self.is_available():
             self.error_occurred.emit("目前環境不支援 Windows 內建試聽")
+            return
+        if not self.has_audio_output_device():
+            with self._lock:
+                self._state = "stopped"
+            self.error_occurred.emit("找不到可用的音訊輸出裝置，無法試聽")
+            self.state_changed.emit("stopped")
             return
 
         with self._lock:
@@ -274,6 +297,7 @@ class AudioPreviewPlayer(QObject):
         active_seq = 0
         has_started_playing = False
         volume_reapplied = False
+        load_started_at = 0.0
         last_emitted_state = "stopped"
         last_poll = 0.0
 
@@ -284,11 +308,19 @@ class AudioPreviewPlayer(QObject):
                     user32.DispatchMessageW(ctypes.byref(msg))
 
                 handled_cmd = False
+                pending_cmds: list[tuple[Any, ...]] = []
+                if not player.value:
+                    try:
+                        pending_cmds.append(self._cmd_queue.get(timeout=0.5))
+                    except queue.Empty:
+                        continue
                 while True:
                     try:
-                        cmd = self._cmd_queue.get_nowait()
+                        pending_cmds.append(self._cmd_queue.get_nowait())
                     except queue.Empty:
                         break
+
+                for cmd in pending_cmds:
                     handled_cmd = True
                     op = cmd[0]
 
@@ -301,6 +333,7 @@ class AudioPreviewPlayer(QObject):
                         self._release_player(player)
                         has_started_playing = False
                         volume_reapplied = False
+                        load_started_at = 0.0
                         last_emitted_state = "stopped"
                         if done_ev is not None:
                             done_ev.set()
@@ -310,6 +343,7 @@ class AudioPreviewPlayer(QObject):
                         self._release_player(player)
                         has_started_playing = False
                         volume_reapplied = False
+                        load_started_at = 0.0
 
                         with self._lock:
                             stale = seq != self._load_seq
@@ -343,6 +377,7 @@ class AudioPreviewPlayer(QObject):
 
                         player = new_player
                         active_seq = seq
+                        load_started_at = time.monotonic()
                         last_emitted_state = "loading"
                         _vcall(player, _SLOT_SET_MUTE, ctypes.c_long, [wintypes.BOOL], bool(muted))
                         _vcall(player, _SLOT_SET_VOLUME, ctypes.c_long, [ctypes.c_float], float(vol))
@@ -451,11 +486,28 @@ class AudioPreviewPlayer(QObject):
                         self._release_player(player)
                         has_started_playing = False
                         volume_reapplied = False
+                        load_started_at = 0.0
                         with self._lock:
                             self._state = "stopped"
                         last_emitted_state = "stopped"
                         self.state_changed.emit("stopped")
                         self.position_changed.emit(0.0, max(0.0, dur_s))
+                        continue
+                    elif (
+                        not has_started_playing
+                        and load_started_at > 0.0
+                        and (now - load_started_at >= self._loading_timeout_sec)
+                    ):
+                        self._release_player(player)
+                        has_started_playing = False
+                        volume_reapplied = False
+                        load_started_at = 0.0
+                        with self._lock:
+                            self._state = "stopped"
+                        last_emitted_state = "stopped"
+                        self.error_occurred.emit("試聽載入逾時，請檢查網路連線或確認音訊輸出裝置")
+                        self.state_changed.emit("stopped")
+                        self.position_changed.emit(0.0, 0.0)
                         continue
 
                     if st.value in (_MFP_STATE_PLAYING, _MFP_STATE_PAUSED):

@@ -1,0 +1,766 @@
+"""Window chrome controller: sidebar/inspector animations, brand menu, tray, shortcuts, and theme management."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import replace
+from typing import Any
+
+from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QStringListModel, QTimer, QVariantAnimation, Qt
+from PySide6.QtGui import QColor, QIcon, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QAbstractSpinBox,
+    QApplication,
+    QCheckBox,
+    QColorDialog,
+    QComboBox,
+    QCompleter,
+    QLineEdit,
+    QMenu,
+    QPlainTextEdit,
+    QPushButton,
+    QSystemTrayIcon,
+    QTextEdit,
+    QWidget,
+)
+
+from ..config import get_resource_path, save_settings
+from ..lyrics_service import parse_line_timestamp_sec
+from ..updater import APP_VERSION
+from .icons import make_icon, make_pixmap
+from .main_window_builders import NAV_COLLAPSED_WIDTH, NAV_EXPANDED_WIDTH
+from .theme import (
+    ACCENT_COLOR_OPTIONS,
+    UNIFIED_THEME_OPTIONS,
+    ThemePalette,
+    accent_fg_hex,
+    build_app_qss,
+    build_qt_palette,
+    resolve_effective_accent,
+    resolve_is_dark,
+    resolve_theme_palette,
+    theme_id_from_settings,
+    theme_label_for_settings,
+)
+from .widgets import CommandPaletteDialog, PaletteCommand, make_color_dot_icon
+from .win_chrome import apply_windows_titlebar_theme, bring_window_to_front
+
+
+class _ChromeMixin:
+    """Chrome behavior, animations, system tray, shortcuts, and theme application for MainWindow."""
+
+    def _jump_to_new_search(self) -> None:
+        self.set_mode("gd")
+        self._focus_search_box()
+
+    def _on_splitter_moved(self, _pos: int, _index: int) -> None:
+        if self.inspector_pane.isVisible() and self.inspector_pane.width() > 0:
+            self._saved_inspector_width = self.inspector_pane.width()
+
+    def _lock_inspector_width(self, target_w: int) -> None:
+        if self._mode == "queue" or not self.inspector_pane.isVisible() or target_w <= 0:
+            return
+        total = self.main_splitter.width() - self.main_splitter.handleWidth()
+        if total > target_w + 220:
+            self.main_splitter.setSizes([total - target_w, target_w])
+
+    def _should_animate(self, animate: bool | None) -> bool:
+        if animate is not None:
+            return bool(animate)
+        return self.isVisible() and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
+
+    def _set_sidebar_labels_visible(self, show_labels: bool) -> None:
+        for btn in self._nav_buttons:
+            btn.set_collapsed(not show_labels)
+
+    def _apply_sidebar_state(self) -> None:
+        self.nav_sidebar.setFixedWidth(NAV_EXPANDED_WIDTH if self._sidebar_expanded else NAV_COLLAPSED_WIDTH)
+        self._set_sidebar_labels_visible(self._sidebar_expanded)
+
+    def _save_persisted_settings(self, **updates: Any) -> None:
+        self._persisted_settings = replace(self._persisted_settings, **updates)
+        self.settings = replace(self.settings, **updates)
+        save_settings(self._persisted_settings, path=self._settings_path)
+
+    def toggle_sidebar(self, _checked: bool = False, *, animate: bool | None = None) -> None:
+        """Toggle unified left navigation between 192px and 56px with smooth transition and zero Inspector jump."""
+        if self._sidebar_anim is not None:
+            self._sidebar_anim.stop()
+            self._sidebar_anim = None
+
+        kept_w = (
+            self.inspector_pane.width()
+            if (self.inspector_pane.isVisible() and self.inspector_pane.width() > 0)
+            else self._saved_inspector_width
+        )
+        cur_w = self.nav_sidebar.width()
+        self._sidebar_expanded = not self._sidebar_expanded
+        target_w = NAV_EXPANDED_WIDTH if self._sidebar_expanded else NAV_COLLAPSED_WIDTH
+        self.sidebar_toggle_btn.setChecked(self._sidebar_expanded)
+        self.sidebar_toggle_btn.setIcon(
+            make_icon("sidebar", self._palette.text if self._sidebar_expanded else self._palette.muted, size=16)
+        )
+
+        if self._persisted_settings.sidebar_visible != self._sidebar_expanded:
+            self._save_persisted_settings(sidebar_visible=self._sidebar_expanded)
+
+        if not self._should_animate(animate) or cur_w == target_w:
+            self._apply_sidebar_state()
+            cw = self.centralWidget()
+            if cw is not None and cw.layout() is not None:
+                cw.layout().activate()
+            self._lock_inspector_width(kept_w)
+            QTimer.singleShot(0, lambda w=kept_w: self._lock_inspector_width(w))
+            return
+
+        expanding = target_w > cur_w
+        if not expanding:
+            self._set_sidebar_labels_visible(False)
+        revealed = [not expanding]
+
+        anim = QVariantAnimation(self)
+        anim.setDuration(180)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.setStartValue(cur_w)
+        anim.setEndValue(target_w)
+
+        def _on_step(val: Any) -> None:
+            w = int(val)
+            self.nav_sidebar.setFixedWidth(w)
+            if expanding and not revealed[0] and w >= 132:
+                revealed[0] = True
+                self._set_sidebar_labels_visible(True)
+            self._lock_inspector_width(kept_w)
+
+        def _on_done() -> None:
+            if self._sidebar_anim is anim:
+                self._sidebar_anim = None
+            self._apply_sidebar_state()
+            self._lock_inspector_width(kept_w)
+            QTimer.singleShot(0, lambda w=kept_w: self._lock_inspector_width(w))
+
+        anim.valueChanged.connect(_on_step)
+        anim.finished.connect(_on_done)
+        self._sidebar_anim = anim
+        anim.start()
+
+    def _animate_inspector_visibility(self, show: bool, *, animate: bool | None = None) -> None:
+        was_running = self._inspector_anim is not None
+        cur_w = max(0, self.inspector_pane.width()) if self.inspector_pane.isVisible() else 0
+        if self._inspector_anim is not None:
+            self._inspector_anim.stop()
+            self._inspector_anim = None
+
+        self.view_toggle_btn.setChecked(show)
+        self.view_toggle_btn.setIcon(
+            make_icon("panel_right", self._palette.text if show else self._palette.muted, size=16)
+        )
+        if not was_running and show == self.inspector_pane.isVisible():
+            return
+
+        total = max(0, self.main_splitter.width() - self.main_splitter.handleWidth())
+        if not self._should_animate(animate) or total <= 440:
+            self.inspector_pane.end_slide(visible=show)
+            if show:
+                self._lock_inspector_width(self._saved_inspector_width)
+                QTimer.singleShot(0, lambda w=self._saved_inspector_width: self._lock_inspector_width(w))
+            return
+
+        anim = QVariantAnimation(self)
+        anim.setDuration(180)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        if not show:
+            if not was_running and cur_w >= 440:
+                self._saved_inspector_width = cur_w
+            self.inspector_pane.begin_slide(max(cur_w, self._saved_inspector_width))
+            anim.setStartValue(cur_w)
+            anim.setEndValue(0)
+
+            def _on_close_step(val: Any) -> None:
+                w = max(0, int(val))
+                self.inspector_pane.setMaximumWidth(w)
+                self.main_splitter.setSizes([max(220, total - w), w])
+
+            def _on_close_done() -> None:
+                if self._inspector_anim is anim:
+                    self._inspector_anim = None
+                self.inspector_pane.end_slide(visible=False)
+
+            anim.valueChanged.connect(_on_close_step)
+            anim.finished.connect(_on_close_done)
+        else:
+            target_w = min(self._saved_inspector_width, max(440, total - 240))
+            self.inspector_pane.begin_slide(target_w)
+            self.inspector_pane.setMaximumWidth(cur_w)
+            self.inspector_pane.show()
+            self.main_splitter.setSizes([max(220, total - cur_w), cur_w])
+            anim.setStartValue(cur_w)
+            anim.setEndValue(target_w)
+
+            def _on_open_step(val: Any) -> None:
+                w = max(0, int(val))
+                self.inspector_pane.setMaximumWidth(w)
+                self.main_splitter.setSizes([max(220, total - w), w])
+
+            def _on_open_done() -> None:
+                if self._inspector_anim is anim:
+                    self._inspector_anim = None
+                self.inspector_pane.end_slide(visible=True)
+                self._lock_inspector_width(target_w)
+                QTimer.singleShot(0, lambda w=target_w: self._lock_inspector_width(w))
+
+            anim.valueChanged.connect(_on_open_step)
+            anim.finished.connect(_on_open_done)
+
+        self._inspector_anim = anim
+        anim.start()
+
+    def _on_view_button_clicked(self, _checked: bool = False, *, animate: bool | None = None) -> None:
+        if self._mode == "queue":
+            return
+        show = not self.inspector_pane.isVisible()
+        self._inspector_hidden_by_user = not show
+        self._animate_inspector_visibility(show, animate=animate)
+
+    # --- Brand App Menu, System Tray & Shortcuts ---
+
+    def _build_app_menu(self) -> QMenu:
+        """Build top-left compact app menu tailored for Music Tool Box."""
+        menu = QMenu(self)
+        menu.setMinimumWidth(196)
+        text_col = self._palette.text
+        self._app_menu_icon_names = [
+            "file_audio",
+            "folder_plus",
+            "folder_open",
+            "terminal",
+            "settings",
+            "arrow_up_circle",
+            "log_out",
+        ]
+        act_local = menu.addAction(make_icon("file_audio", text_col, size=14), "開啟本地音檔...")
+        act_batch = menu.addAction(make_icon("folder_plus", text_col, size=14), "開啟批次資料夾...")
+        act_output = menu.addAction(make_icon("folder_open", text_col, size=14), "開啟輸出資料夾")
+        menu.addSeparator()
+        act_cmd = menu.addAction(make_icon("terminal", text_col, size=14), "指令面板")
+        act_settings = menu.addAction(make_icon("settings", text_col, size=14), "設定")
+        menu.addSeparator()
+        act_ver = menu.addAction(f"Version {APP_VERSION}")
+        act_ver.setEnabled(False)
+        act_update = menu.addAction(make_icon("arrow_up_circle", text_col, size=14), "檢查更新")
+        menu.addSeparator()
+        act_quit = menu.addAction(make_icon("log_out", text_col, size=14), "退出")
+
+        act_local.triggered.connect(self._pick_local_file)
+        act_batch.triggered.connect(self._pick_batch_folder)
+        act_output.triggered.connect(self._open_output_dir)
+        act_cmd.triggered.connect(self.open_command_palette)
+        act_settings.triggered.connect(self._open_settings)
+        act_update.triggered.connect(lambda: self.check_for_updates_async(silent=False))
+        act_quit.triggered.connect(self._quit_completely)
+        return menu
+
+    def _show_app_menu(self) -> None:
+        self._set_widget_prop(self.app_menu_btn, "menuOpen", "true")
+        menu = self._build_app_menu()
+        try:
+            pos = self.app_menu_btn.mapToGlobal(QPoint(0, self.app_menu_btn.height() + 4))
+            menu.exec(pos)
+        finally:
+            self._set_widget_prop(self.app_menu_btn, "menuOpen", "false")
+
+    def _build_tray_menu(self) -> QMenu:
+        """Build concise tray menu ordered consistently with in-app navigation."""
+        menu = QMenu(self)
+        act_main = menu.addAction("主視窗")
+        menu.addSeparator()
+        act_search = menu.addAction("線上搜尋")
+        act_local = menu.addAction("本地補全")
+        act_batch = menu.addAction("批次補全")
+        act_queue = menu.addAction("下載佇列")
+        menu.addSeparator()
+        act_output = menu.addAction("開啟輸出資料夾")
+        act_settings = menu.addAction("設定")
+        act_update = menu.addAction("檢查更新")
+        menu.addSeparator()
+        act_quit = menu.addAction("退出")
+
+        act_main.triggered.connect(self._restore_from_tray)
+        act_search.triggered.connect(self._tray_open_search)
+        act_local.triggered.connect(self._tray_open_local)
+        act_batch.triggered.connect(self._tray_open_batch)
+        act_queue.triggered.connect(self._tray_open_queue)
+        act_output.triggered.connect(self._open_output_dir)
+        act_settings.triggered.connect(self._tray_open_settings)
+        act_update.triggered.connect(self._tray_check_updates)
+        act_quit.triggered.connect(self._quit_completely)
+
+        self._tray_actions = [
+            (act_main, "app_window"),
+            (act_search, "search"),
+            (act_local, "music"),
+            (act_batch, "folder"),
+            (act_queue, "queue"),
+            (act_output, "folder_open"),
+            (act_settings, "settings"),
+            (act_update, "arrow_up_circle"),
+            (act_quit, "log_out"),
+        ]
+        self._tray_menu = menu
+        for act, icon_name in self._tray_actions:
+            act.setIcon(make_icon(icon_name, self._palette.text, size=14))
+        return menu
+
+    def _tray_open_local(self) -> None:
+        self._restore_from_tray()
+        self.set_mode("local")
+
+    def _tray_open_batch(self) -> None:
+        self._restore_from_tray()
+        self.set_mode("batch")
+
+    def _tray_open_search(self) -> None:
+        self._restore_from_tray()
+        self.set_mode("gd")
+        self._focus_search_box()
+
+    def _tray_open_queue(self) -> None:
+        self._restore_from_tray()
+        self.set_mode("queue")
+
+    def _tray_open_settings(self) -> None:
+        self._restore_from_tray()
+        self._open_settings()
+
+    def _tray_check_updates(self) -> None:
+        self._restore_from_tray()
+        self.check_for_updates_async(silent=False)
+
+    def _init_tray(self) -> None:
+        if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+            return
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        icon_path = get_resource_path("packaging/icon.ico")
+        icon = QIcon(str(icon_path)) if icon_path.is_file() else self.windowIcon()
+        tray = QSystemTrayIcon(icon, self)
+        tray.setToolTip("Music Tool Box")
+        tray.setContextMenu(self._build_tray_menu())
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+        self._tray_icon = tray
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self._restore_from_tray()
+
+    def _restore_from_tray(self) -> None:
+        bring_window_to_front(self)
+
+    def _quit_completely(self) -> None:
+        self._force_quit = True
+        self.close()
+
+    def _notify_tray(self, title: str, message: str) -> None:
+        if (
+            self.settings.notify_on_complete
+            and self._tray_icon is not None
+            and self._tray_icon.isVisible()
+            and not self.isActiveWindow()
+        ):
+            self._tray_icon.showMessage(title, message, QSystemTrayIcon.MessageIcon.Information, 3500)
+
+    def _setup_shortcuts(self) -> None:
+        QShortcut(QKeySequence("Ctrl+F"), self).activated.connect(self._focus_search_box)
+        QShortcut(QKeySequence("Ctrl+K"), self).activated.connect(self.open_command_palette)
+        QShortcut(QKeySequence("Ctrl+B"), self).activated.connect(self.toggle_sidebar)
+        QShortcut(QKeySequence("Ctrl+,"), self).activated.connect(self._open_settings)
+        QShortcut(QKeySequence("Ctrl+1"), self).activated.connect(lambda: self.set_mode("gd"))
+        QShortcut(QKeySequence("Ctrl+2"), self).activated.connect(lambda: self.set_mode("local"))
+        QShortcut(QKeySequence("Ctrl+3"), self).activated.connect(lambda: self.set_mode("batch"))
+        QShortcut(QKeySequence("Ctrl+4"), self).activated.connect(lambda: self.set_mode("queue"))
+
+        for seq in ("Ctrl+Return", "Ctrl+Enter"):
+            QShortcut(QKeySequence(seq), self).activated.connect(
+                lambda: self.export_btn.isEnabled() and self._trigger_export()
+            )
+
+        for w in (
+            self,
+            self.candidate_table,
+            self.queue_table,
+            self.preview_slider,
+            self.preview_volume_slider,
+            self.cover_label,
+            self.lyrics_edit.viewport(),
+        ):
+            w.installEventFilter(self)
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        apply_windows_titlebar_theme(
+            self,
+            is_dark=self._is_dark,
+            caption_hex=self._palette.chrome,
+            text_hex=self._palette.text,
+            border_hex=self._palette.hairline,
+        )
+
+    def _setup_search_completer(self) -> None:
+        self._search_history_model = QStringListModel(list(self.settings.search_history), self)
+        completer = QCompleter(self._search_history_model, self)
+        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+        self.search_input.setCompleter(completer)
+        self._search_completer = completer
+
+    def _record_search_history(self, query: str) -> None:
+        cleaned = (query or "").strip()
+        if not cleaned:
+            return
+        hist = [cleaned] + [item for item in self.settings.search_history if item != cleaned]
+        hist = hist[:10]
+        if hist != self.settings.search_history:
+            self._save_persisted_settings(search_history=hist)
+            self._search_history_model.setStringList(hist)
+
+    def eventFilter(self, obj: Any, event: Any) -> bool:
+        etype = event.type()
+        if obj is self.cover_label and etype == QEvent.Type.MouseButtonRelease:
+            if event.button() == Qt.MouseButton.LeftButton and self._current_cover is not None:
+                self._open_cover_lightbox()
+                return True
+
+        if obj is self.preview_volume_slider and etype == QEvent.Type.Wheel:
+            delta_steps = 1 if event.angleDelta().y() > 0 else -1
+            new_val = max(0, min(100, self.preview_volume_slider.value() + delta_steps * 5))
+            self.preview_volume_slider.setValue(new_val)
+            return True
+
+        if obj is self.lyrics_edit.viewport() and etype == QEvent.Type.MouseButtonRelease:
+            if event.button() == Qt.MouseButton.LeftButton and not self.lyrics_edit.textCursor().hasSelection():
+                if self._preview_source and self.audio_player.state in ("playing", "paused"):
+                    cursor = self.lyrics_edit.cursorForPosition(event.pos())
+                    ts = parse_line_timestamp_sec(cursor.block().text())
+                    if ts is not None:
+                        self.audio_player.seek(ts)
+                        return True
+
+        if etype == QEvent.Type.KeyPress:
+            key = event.key()
+            if obj is self.queue_table and key == Qt.Key.Key_Delete:
+                row = self.queue_table.currentRow()
+                if 0 <= row < len(self._gd_queue):
+                    self._remove_queue_row(row)
+                    return True
+
+            focus = QApplication.focusWidget()
+            blocked_types = (
+                QLineEdit,
+                QPlainTextEdit,
+                QTextEdit,
+                QAbstractSpinBox,
+                QPushButton,
+                QCheckBox,
+                QComboBox,
+            )
+            if focus is None or (not isinstance(focus, blocked_types) and focus is not self.batch_table):
+                if key == Qt.Key.Key_Space and self.preview_play_btn.isEnabled():
+                    self._toggle_preview_play()
+                    return True
+                if key in (Qt.Key.Key_Left, Qt.Key.Key_Right) and self.audio_player.state in ("playing", "paused"):
+                    if self._preview_duration > 0:
+                        cur = (self.preview_slider.value() / 1000.0) * self._preview_duration
+                        step = -5.0 if key == Qt.Key.Key_Left else 5.0
+                        self.audio_player.seek(max(0.0, min(self._preview_duration, cur + step)))
+                        return True
+        return super().eventFilter(obj, event)
+
+    def _focus_search_box(self) -> None:
+        target = {
+            "gd": self.search_input,
+            "local": self.local_search_input,
+            "batch": self.batch_filter_input,
+            "queue": self.queue_filter_input,
+        }.get(self._mode)
+        if target is not None:
+            target.setFocus()
+            target.selectAll()
+
+    def open_command_palette(self) -> None:
+        """Open `Ctrl+K` quick command launcher."""
+        commands = [
+            PaletteCommand("切換至：線上搜尋下載", "搜尋雙音源並下載最高無損音質", "Ctrl+1", lambda: self.set_mode("gd")),
+            PaletteCommand("切換至：本地音檔補全", "為現有音檔補齊封面、標籤與歌詞", "Ctrl+2", lambda: self.set_mode("local")),
+            PaletteCommand("切換至：資料夾批次補全", "批次掃描整個資料夾並輸出", "Ctrl+3", lambda: self.set_mode("batch")),
+            PaletteCommand("切換至：下載佇列與紀錄", "檢視任務進度、速率與重試失敗項目", "Ctrl+4", lambda: self.set_mode("queue")),
+            PaletteCommand("展開 / 收合導覽側欄", "切換左側導覽列展開或精簡圖示條", "Ctrl+B", self.toggle_sidebar),
+            PaletteCommand("切換明暗外觀模式", "在系統 / 淺色 / 深色模式間切換", "", self._cycle_theme_mode),
+            PaletteCommand("切換 24-bit 無損嚴格模式", "開啟或關閉僅限下載 24-bit FLAC 保護", "", self._toggle_24bit_guard),
+            PaletteCommand("開啟輸出資料夾", self.settings.output_dir, "", self._open_output_dir),
+            PaletteCommand("變更輸出資料夾...", "選擇新的預設儲存位置", "", self._choose_output_dir),
+            PaletteCommand("開啟設定", "分類調整輸出、歌詞、封面與外觀主題", "Ctrl+,", self._open_settings),
+            PaletteCommand("檢查軟體更新", "檢查 GitHub Release 最新版本並自動安裝", "", lambda: self.check_for_updates_async(silent=False)),
+        ]
+        if self._candidates and self._mode == "gd":
+            commands.append(
+                PaletteCommand("將選取結果加入下載佇列", "把目前選取的搜尋曲目送入佇列", "", lambda: self._add_selected_to_gd_queue())
+            )
+        if self._gd_queue:
+            commands.append(
+                PaletteCommand("開始執行佇列下載", f"共 {len(self._gd_queue)} 筆任務紀錄", "", self._trigger_gd_queue_download)
+            )
+        CommandPaletteDialog(commands, parent=self).exec()
+
+    # --- Theme, Icons, Adaptive Accent ---
+
+    def _theme_btn_label(self) -> str:
+        return {
+            "system": "System",
+            "light": "Light",
+            "dark": "Dark",
+        }.get(self.settings.theme_mode, "System")
+
+    def apply_theme_settings(
+        self,
+        *,
+        theme_mode: str | None = None,
+        theme_preset: str | None = None,
+        adaptive_accent: bool | None = None,
+        accent_color: str | None = None,
+        ui_font_size: int | None = None,
+    ) -> None:
+        """Apply visual/theme changes immediately and persist them to settings."""
+        updates: dict[str, Any] = {}
+        if theme_mode is not None:
+            updates["theme_mode"] = theme_mode
+        if theme_preset is not None:
+            updates["theme_preset"] = theme_preset
+        if adaptive_accent is not None:
+            updates["adaptive_accent"] = adaptive_accent
+        if accent_color is not None:
+            updates["accent_color"] = accent_color
+        if ui_font_size is not None:
+            updates["ui_font_size"] = 14 if ui_font_size == 14 else 12
+        if not updates:
+            return
+        self._adaptive_theme_timer.stop()
+        self._save_persisted_settings(**updates)
+        self._apply_theme()
+
+    def _cycle_theme_mode(self) -> None:
+        order = ("system", "light", "dark")
+        try:
+            nxt = order[(order.index(self.settings.theme_mode) + 1) % len(order)]
+        except ValueError:
+            nxt = "light"
+        self.apply_theme_settings(theme_mode=nxt, theme_preset="default")
+
+    def _show_preset_preview_menu(self) -> None:
+        menu = QMenu(self)
+        active_tid = theme_id_from_settings(self.settings.theme_mode, self.settings.theme_preset)
+        theme_actions: dict[Any, tuple[str, str]] = {}
+        for tid, label, mode, preset in UNIFIED_THEME_OPTIONS:
+            prefix = "✓ " if tid == active_tid else "   "
+            act = menu.addAction(f"{prefix}{label}")
+            theme_actions[act] = (mode, preset)
+
+        menu.addSeparator()
+        accent_menu = menu.addMenu("Accent Color")
+        accent_actions: dict[Any, str] = {}
+        preset_def = resolve_theme_palette(is_dark=self._is_dark, preset=self.settings.theme_preset).accent
+        for hex_val, lbl in ACCENT_COLOR_OPTIONS:
+            mark = "✓ " if self.settings.accent_color == hex_val else "   "
+            a_act = accent_menu.addAction(make_color_dot_icon(hex_val or preset_def, size=12), f"{mark}{lbl}")
+            accent_actions[a_act] = hex_val
+        accent_menu.addSeparator()
+        act_custom_accent = accent_menu.addAction("Custom...")
+
+        menu.addSeparator()
+        act_more = menu.addAction("Appearance Settings...")
+
+        menu.adjustSize()
+        hint = menu.sizeHint()
+        pill_rect = self.status_preset_pill.rect()
+        pos = self.status_preset_pill.mapToGlobal(QPoint(pill_rect.width() - hint.width(), -hint.height() - 4))
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            x = max(avail.left() + 4, min(pos.x(), avail.right() - hint.width() - 4))
+            y = max(avail.top() + 4, min(pos.y(), avail.bottom() - hint.height() - 4))
+            pos = QPoint(x, y)
+
+        chosen = menu.exec(pos)
+        if chosen is None:
+            return
+        if chosen in theme_actions:
+            m_val, p_val = theme_actions[chosen]
+            self.apply_theme_settings(theme_mode=m_val, theme_preset=p_val)
+        elif chosen in accent_actions:
+            hx = accent_actions[chosen]
+            if hx:
+                self.apply_theme_settings(accent_color=hx, adaptive_accent=False)
+            else:
+                self.apply_theme_settings(accent_color="")
+        elif chosen == act_custom_accent:
+            picked = QColorDialog.getColor(QColor(self._palette.accent), self, "Pick Custom Accent Color")
+            if picked.isValid():
+                self.apply_theme_settings(accent_color=picked.name().upper(), adaptive_accent=False)
+        elif chosen == act_more:
+            self._open_settings(category_index=3)
+
+    def _toggle_24bit_guard(self) -> None:
+        new_val = not self.settings.strict_24bit_only
+        self._save_persisted_settings(strict_24bit_only=new_val)
+        self.pipeline.update_settings(self.settings)
+        if self._current_bundle is not None:
+            self._refresh_quality_badge(self._current_bundle)
+        self._refresh_status_pills()
+        self._refresh_icons(self._palette)
+        self.toast.show_toast("已開啟「24-bit 無損鎖定」" if new_val else "已關閉「24-bit 無損鎖定」")
+
+    def _refresh_status_pills(self) -> None:
+        self.status_24bit_pill.setText("24-bit 鎖定")
+        self._set_widget_prop(self.status_24bit_pill, "active", "true" if self.settings.strict_24bit_only else "false")
+        self.status_preset_pill.setText(theme_label_for_settings(self.settings.theme_mode, self.settings.theme_preset))
+        self.status_preset_pill.setIcon(make_color_dot_icon(self._palette.accent, size=10))
+
+    def _schedule_adaptive_theme(self) -> None:
+        """Debounce rapid cover-adaptive QSS rebuilds on live desktop windows."""
+        if not self.isVisible() or os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+            self._apply_theme()
+            return
+        self._adaptive_theme_timer.start(100)
+
+    def _apply_theme(self) -> None:
+        app = QApplication.instance()
+        qapp = app if isinstance(app, QApplication) else None
+        self._is_dark = resolve_is_dark(self.settings.theme_mode, qapp, preset=self.settings.theme_preset)
+        cover_bytes = self._current_cover.data if self._current_cover is not None else None
+        self._current_accent = resolve_effective_accent(
+            is_dark=self._is_dark,
+            preset=self.settings.theme_preset,
+            accent_color=self.settings.accent_color,
+            adaptive_accent=self.settings.adaptive_accent,
+            cover_bytes=cover_bytes,
+        )
+
+        pal = resolve_theme_palette(
+            is_dark=self._is_dark,
+            preset=self.settings.theme_preset,
+            accent_hex=self._current_accent,
+        )
+        self._palette = pal
+        font_px = 14 if self.settings.ui_font_size == 14 else 12
+        theme_key = (self._is_dark, self.settings.theme_preset, self._current_accent, font_px)
+        if qapp is not None and theme_key != self._last_theme_key:
+            self._last_theme_key = theme_key
+            qapp.setPalette(build_qt_palette(pal))
+            qapp.setStyleSheet(
+                build_app_qss(
+                    is_dark=self._is_dark,
+                    accent_hex=self._current_accent,
+                    preset=self.settings.theme_preset,
+                    base_font_px=font_px,
+                )
+            )
+            apply_windows_titlebar_theme(
+                self,
+                is_dark=self._is_dark,
+                caption_hex=pal.chrome,
+                text_hex=pal.text,
+                border_hex=pal.hairline,
+            )
+
+        self._two_line_delegate.set_palette_colors(is_dark=self._is_dark, muted_hex=pal.muted, font_px=font_px)
+        self._progress_delegate.set_theme_colors(
+            accent_hex=pal.accent,
+            is_dark=self._is_dark,
+            success_hex=pal.success,
+            warning_hex=pal.warning,
+            error_hex=pal.error,
+        )
+        lyr_font = self.lyrics_edit.font()
+        if lyr_font.pixelSize() != font_px:
+            lyr_font.setPixelSize(font_px)
+            self.lyrics_edit.setFont(lyr_font)
+
+        row_h = 56 if font_px >= 14 else 50
+        for tbl in (self.candidate_table, self.batch_table, self.queue_table):
+            if tbl.verticalHeader().defaultSectionSize() != row_h:
+                tbl.verticalHeader().setDefaultSectionSize(row_h)
+
+        self._refresh_icons(pal)
+        self._refresh_status_pills()
+        self.viewport_repaint_tables()
+        if self._last_highlighted_line is not None:
+            line = self._last_highlighted_line
+            self._last_highlighted_line = None
+            self._highlight_lyric_line(line)
+
+    def viewport_repaint_tables(self) -> None:
+        for tbl in (self.candidate_table, self.batch_table, self.queue_table):
+            tbl.viewport().update()
+
+    def _refresh_icons(self, pal: ThemePalette) -> None:
+        def _nav_color(active: bool) -> str:
+            return pal.accent if active else pal.muted
+
+        self.gd_mode_btn.set_icon("search", _nav_color(self._mode == "gd"))
+        self.local_mode_btn.set_icon("music", _nav_color(self._mode == "local"))
+        self.batch_mode_btn.set_icon("folder", _nav_color(self._mode == "batch"))
+        self.queue_mode_btn.set_icon("queue", _nav_color(self._mode == "queue"))
+
+        theme_icon = {"light": "sun", "dark": "moon"}.get(self.settings.theme_mode, "monitor")
+        theme_lbl = self._theme_btn_label()
+        self.theme_btn.set_icon(theme_icon, pal.muted)
+        self.theme_btn.set_title(theme_lbl)
+        self.theme_btn.setToolTip(f"外觀主題：{theme_lbl}（點擊切換）")
+        self.settings_btn.set_icon("settings", pal.muted)
+
+        primary_fg = accent_fg_hex(pal.accent)
+        insp_active = (self._mode != "queue") and (not self._inspector_hidden_by_user)
+        self.sidebar_toggle_btn.setIcon(make_icon("sidebar", pal.text if self._sidebar_expanded else pal.muted, size=16))
+        self.cmd_palette_btn.setIcon(make_icon("terminal", pal.muted, size=16))
+        self.view_toggle_btn.setIcon(make_icon("panel_right", pal.text if insp_active else pal.muted, size=16))
+        self.nav_menu_chevron.setPixmap(make_pixmap("chevron_down", pal.muted, size=10))
+        self.pick_local_btn.setIcon(make_icon("file_audio", primary_fg, size=16))
+        self.pick_folder_btn.setIcon(make_icon("folder_plus", primary_fg, size=16))
+        self.queue_new_btn.setIcon(make_icon("plus", primary_fg, size=16))
+        self.batch_select_all_btn.setIcon(make_icon("check_all", pal.muted, size=16))
+        self.batch_match_btn.setIcon(make_icon("sparkles", pal.muted, size=16))
+        self.batch_retry_failed_btn.setIcon(make_icon("refresh", pal.muted, size=16))
+
+        self.queue_view_start_btn.setIcon(make_icon("play", pal.muted, size=16))
+        self.queue_retry_failed_btn.setIcon(make_icon("refresh", pal.muted, size=16))
+        self.queue_clear_done_btn.setIcon(make_icon("check", pal.muted, size=16))
+        self.queue_clear_all_btn.setIcon(make_icon("trash", pal.muted, size=16))
+
+        for box in (self.gd_search_box, self.local_search_box, self.batch_search_box, self.queue_search_box):
+            box.set_icon_color(pal.muted)
+        for wrap in (self.cand_table_wrap, self.batch_table_wrap, self.queue_table_wrap):
+            wrap.set_icon_color(pal.muted)
+
+        state = self.audio_player.state
+        self.preview_play_btn.setIcon(make_icon("pause" if state == "playing" else "play", pal.text, size=12))
+        self.preview_stop_btn.setIcon(make_icon("stop", pal.muted, size=12))
+        self._update_volume_icon()
+        self.copy_url_btn.setIcon(make_icon("copy", pal.muted, size=12))
+        self.status_update_pill.setIcon(make_icon("arrow_up_circle", pal.accent, size=14))
+
+        self.open_output_btn.setIcon(make_icon("folder_open", pal.muted, size=16))
+        self.status_24bit_pill.setIcon(make_icon("shield", pal.accent if self.settings.strict_24bit_only else pal.muted, size=16))
+        for act, icon_name in self._tray_actions:
+            act.setIcon(make_icon(icon_name, pal.text, size=14))
+
+    @staticmethod
+    def _set_widget_prop(widget: QWidget, prop: str, val: str) -> None:
+        if widget.property(prop) == val:
+            return
+        widget.setProperty(prop, val)
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)

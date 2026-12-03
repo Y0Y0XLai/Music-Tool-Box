@@ -1,0 +1,174 @@
+"""Lifecycle manager for background TaskWorker threads with non-blocking retirement."""
+
+from __future__ import annotations
+
+from typing import Any, Callable
+
+from PySide6.QtCore import QObject
+
+from .workers import TaskWorker
+
+
+class WorkerManager:
+    """Own active, retired, and update-check QThread workers without UI freezes or QObject leaks."""
+
+    def __init__(self, parent: QObject) -> None:
+        self._parent = parent
+        self.active_worker: Any = None
+        self.update_worker: TaskWorker | None = None
+        self.retired_workers: list[TaskWorker] = []
+        self._queue_workers: set[TaskWorker] = set()
+        self.job_seq: int = 0
+        self._queue_job_seq: int | None = None
+
+    def is_busy(self) -> bool:
+        return bool(self.active_worker is not None and self.active_worker.isRunning())
+
+    @property
+    def is_queue_busy(self) -> bool:
+        if self._queue_job_seq is not None and self.is_busy():
+            return True
+        return any(w.isRunning() for w in self._queue_workers)
+
+    def _retire_worker(self, worker: Any) -> None:
+        if worker is None:
+            return
+        try:
+            worker.cancel()
+        except Exception:
+            pass
+        if isinstance(worker, TaskWorker):
+            if worker.isRunning():
+                if worker not in self.retired_workers:
+                    self.retired_workers.append(worker)
+            else:
+                worker.deleteLater()
+
+    def _on_worker_finished(self, worker: TaskWorker, seq: int) -> None:
+        if self.active_worker is worker:
+            self.active_worker = None
+        if self._queue_job_seq == seq:
+            self._queue_job_seq = None
+        self._queue_workers.discard(worker)
+        if worker in self.retired_workers:
+            self.retired_workers.remove(worker)
+        worker.deleteLater()
+
+    def cancel_active(self) -> bool:
+        """Cancel the currently running foreground worker without blocking the UI thread."""
+        if not self.is_busy():
+            return False
+        self.job_seq += 1
+        self._queue_job_seq = None
+        prev = self.active_worker
+        self.active_worker = None
+        self._retire_worker(prev)
+        return True
+
+    def launch(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        on_success: Callable[[Any], None],
+        on_error: Callable[[str], None],
+        on_status: Callable[[str], None] | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
+        on_item: Callable[[int, Any], None] | None = None,
+        on_speed: Callable[[float], None] | None = None,
+        bind_status: bool = False,
+        bind_progress: bool = False,
+        bind_cancel: bool = False,
+        bind_item: bool = False,
+        bind_speed: bool = False,
+        is_queue_job: bool = False,
+        **extra_kwargs: Any,
+    ) -> tuple[int, TaskWorker]:
+        """Cancel and non-blockingly retire any running worker, then start a fresh TaskWorker."""
+        if self.active_worker is not None:
+            prev = self.active_worker
+            self.active_worker = None
+            self._retire_worker(prev)
+
+        self.job_seq += 1
+        seq = self.job_seq
+        self._queue_job_seq = seq if is_queue_job else None
+
+        worker = TaskWorker(fn, *args, parent=self._parent, **extra_kwargs)
+        if is_queue_job:
+            self._queue_workers.add(worker)
+        if bind_status:
+            worker.set_kwarg("status_cb", worker.emit_status)
+        if bind_progress:
+            worker.set_kwarg("progress_cb", worker.emit_progress)
+        if bind_cancel:
+            worker.set_kwarg("cancel_event", worker.cancel_event)
+        if bind_item:
+            worker.set_kwarg("item_cb", worker.emit_item)
+        if bind_speed:
+            worker.set_kwarg("speed_cb", worker.emit_speed)
+
+        if on_status is not None:
+            worker.status_changed.connect(lambda msg, s=seq: s == self.job_seq and on_status(msg))
+        if on_progress is not None:
+            worker.progress_changed.connect(lambda cur, tot, s=seq: s == self.job_seq and on_progress(cur, tot))
+        if on_item is not None:
+            worker.item_updated.connect(lambda idx, item, s=seq: s == self.job_seq and on_item(idx, item))
+        if on_speed is not None:
+            worker.speed_changed.connect(lambda bps, s=seq: s == self.job_seq and on_speed(bps))
+
+        worker.result_ready.connect(lambda res, s=seq: s == self.job_seq and on_success(res))
+        worker.error_occurred.connect(lambda msg, s=seq: s == self.job_seq and on_error(msg))
+        worker.finished.connect(lambda w=worker, s=seq: self._on_worker_finished(w, s))
+
+        self.active_worker = worker
+        worker.start()
+        return seq, worker
+
+    def launch_update_check(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        on_success: Callable[[Any], None],
+        on_error: Callable[[str], None],
+    ) -> TaskWorker | None:
+        """Start an isolated update-check worker without interfering with foreground jobs."""
+        if self.update_worker is not None and self.update_worker.isRunning():
+            return None
+
+        worker = TaskWorker(fn, *args, parent=self._parent)
+        worker.result_ready.connect(on_success)
+        worker.error_occurred.connect(on_error)
+
+        def _cleanup(w: TaskWorker = worker) -> None:
+            if self.update_worker is w:
+                self.update_worker = None
+            w.deleteLater()
+
+        worker.finished.connect(_cleanup)
+        self.update_worker = worker
+        worker.start()
+        return worker
+
+    def shutdown(self, *, active_timeout_ms: int = 1500, retired_timeout_ms: int = 1000) -> None:
+        """Cancel and join all active, update, and retired workers cleanly before window teardown."""
+        self.job_seq += 1
+        self._queue_job_seq = None
+
+        if self.active_worker is not None:
+            if self.active_worker.isRunning():
+                self.active_worker.cancel()
+                self.active_worker.wait(active_timeout_ms)
+            self.active_worker = None
+
+        if self.update_worker is not None:
+            if self.update_worker.isRunning():
+                self.update_worker.cancel()
+                self.update_worker.wait(retired_timeout_ms)
+            self.update_worker = None
+
+        for worker in list(self.retired_workers):
+            if worker.isRunning():
+                worker.cancel()
+                worker.wait(retired_timeout_ms)
+        self.retired_workers.clear()
+        self._queue_workers.clear()

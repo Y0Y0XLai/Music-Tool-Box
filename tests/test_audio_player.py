@@ -47,7 +47,71 @@ def test_format_mmss_and_hresult_messages() -> None:
     assert "0x12345678" in hresult_to_message(0x12345678)
 
 
-@pytest.mark.skipif(sys.platform != "win32" or not AudioPreviewPlayer.is_available(), reason="Windows mfplay.dll required")
+def test_audio_preview_player_no_device_and_loading_timeout(monkeypatch) -> None:
+    app = QApplication.instance() or QApplication([])
+
+    # 1. Missing audio output device fails fast without getting stuck in "loading"
+    monkeypatch.setattr(AudioPreviewPlayer, "is_available", classmethod(lambda cls: True))
+    monkeypatch.setattr(AudioPreviewPlayer, "has_audio_output_device", classmethod(lambda cls: False))
+    player = AudioPreviewPlayer(loading_timeout_sec=0.3)
+    states: list[str] = []
+    errors: list[str] = []
+    player.state_changed.connect(states.append)
+    player.error_occurred.connect(errors.append)
+    try:
+        player.play("dummy.wav", mute=True)
+        app.processEvents()
+        assert player.state == "stopped"
+        assert errors and "音訊輸出裝置" in errors[0]
+        assert "loading" not in states
+    finally:
+        player.close()
+
+    # 2. Hung loading state times out cleanly and releases COM instead of stalling forever
+    if sys.platform == "win32":
+        import ctypes
+        from music_toolbox import audio_player as ap_mod
+
+        released: list[int] = []
+
+        class _FakeMfplay:
+            def MFPCreateMediaPlayer(self, _src, _auto, _opts, _cb, _hwnd, out_ptr):
+                out_ptr._obj.value = 0xCAFE
+                return 0
+
+        def _fake_vcall(_ptr, slot, _restype, _argtypes, *args):
+            if slot == ap_mod._SLOT_GET_STATE and args:
+                args[0]._obj.value = 0  # still empty/loading, never transitions to PLAYING
+            if slot == ap_mod._SLOT_RELEASE:
+                released.append(1)
+            return 0
+
+        monkeypatch.setattr(AudioPreviewPlayer, "has_audio_output_device", classmethod(lambda cls: True))
+        monkeypatch.setattr(AudioPreviewPlayer, "_mfplay_lib", _FakeMfplay())
+        monkeypatch.setattr(ap_mod, "_vcall", _fake_vcall)
+
+        p2 = AudioPreviewPlayer(loading_timeout_sec=0.25)
+        st2: list[str] = []
+        err2: list[str] = []
+        p2.state_changed.connect(st2.append)
+        p2.error_occurred.connect(err2.append)
+        try:
+            p2.play("https://example.invalid/hung.flac", mute=True)
+            assert _wait_until(app, lambda: len(err2) >= 1 and p2.state == "stopped", timeout_sec=3.0), (
+                f"st2={st2}, err2={err2}"
+            )
+            assert "逾時" in err2[0]
+            assert released
+        finally:
+            p2.close()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32"
+    or not AudioPreviewPlayer.is_available()
+    or not AudioPreviewPlayer.has_audio_output_device(),
+    reason="Windows mfplay.dll and an active audio output device are required",
+)
 def test_audio_preview_player_play_pause_seek_stop_sync_and_unlock(tmp_path: Path) -> None:
     app = QApplication.instance() or QApplication([])
     wav_path = _make_silent_wav(tmp_path / "silence.wav", duration_sec=2.0)
