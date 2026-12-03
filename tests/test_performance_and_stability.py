@@ -309,14 +309,12 @@ def test_worker_retirement_queue_guard_soft_wrap_highlight_and_batch_non_clobber
         blocker.set()
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline and (
-            first_worker.isRunning()
-            or first_worker in win._workers.retired_workers
-            or "second" not in results
+            bool(win._workers.retired_workers) or "second" not in results
         ):
             app.processEvents()
             time.sleep(0.02)
         assert results == ["second"]
-        assert first_worker not in win._workers.retired_workers
+        assert win._workers.retired_workers == []
     finally:
         win._quit_completely()
         app.processEvents()
