@@ -3,26 +3,44 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import Any, Callable
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QKeyEvent, QPainter, QPaintEvent, QPen, QPixmap, QResizeEvent
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetrics,
+    QIcon,
+    QKeyEvent,
+    QPainter,
+    QPaintEvent,
+    QPen,
+    QPixmap,
+    QResizeEvent,
+    QValidator,
+    QWheelEvent,
+)
 from PySide6.QtWidgets import (
     QAbstractButton,
     QButtonGroup,
     QColorDialog,
+    QComboBox,
     QDialog,
+    QDoubleSpinBox,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QPushButton,
     QSizePolicy,
     QStackedWidget,
     QStyle,
     QStyledItemDelegate,
+    QStyleOptionButton,
     QStyleOptionViewItem,
     QVBoxLayout,
     QWidget,
@@ -482,14 +500,50 @@ class TwoLineItemDelegate(QStyledItemDelegate):
         self._muted_color = QColor("#71717A")
         self._dimmed_color = QColor("#9CA3AF")
         self._badge_bg = QColor("#F1F3F5")
+        self._accent_color = QColor("#007AFF")
+        self._success_color = QColor("#34C759")
+        self._warning_color = QColor("#FF9F0A")
+        self._error_color = QColor("#FF3B30")
         self._font_px = 12
 
-    def set_palette_colors(self, *, is_dark: bool, muted_hex: str, font_px: int = 12) -> None:
+    def set_palette_colors(
+        self,
+        *,
+        is_dark: bool,
+        muted_hex: str,
+        font_px: int = 12,
+        accent_hex: str = "#007AFF",
+        success_hex: str | None = None,
+        warning_hex: str | None = None,
+        error_hex: str | None = None,
+    ) -> None:
         self._is_dark = is_dark
         self._muted_color = QColor(muted_hex)
         self._dimmed_color = QColor("#6E737D") if is_dark else QColor("#9CA3AF")
         self._badge_bg = QColor("#2C2C2E") if is_dark else QColor("#F1F3F5")
+        self._accent_color = QColor(accent_hex)
+        if success_hex:
+            self._success_color = QColor(success_hex)
+        if warning_hex:
+            self._warning_color = QColor(warning_hex)
+        if error_hex:
+            self._error_color = QColor(error_hex)
         self._font_px = 14 if font_px == 14 else 12
+
+    def _resolve_token_color(self, raw: Any, *, fallback: QColor) -> QColor:
+        if not raw:
+            return fallback
+        key = str(raw)
+        token_map = {
+            "accent": self._accent_color,
+            "muted": self._muted_color,
+            "success": self._success_color,
+            "warning": self._warning_color,
+            "error": self._error_color,
+        }
+        if key in token_map:
+            return token_map[key]
+        return QColor(key)
 
     def sizeHint(self, option: QStyleOptionViewItem, index: Any) -> QSize:
         base = super().sizeHint(option, index)
@@ -507,7 +561,7 @@ class TwoLineItemDelegate(QStyledItemDelegate):
         subtitle = str(index.data(ROLE_SUBTITLE) or "")
         dimmed = bool(index.data(ROLE_DIMMED))
         icon_name = index.data(ROLE_ICON_NAME)
-        icon_color = str(index.data(ROLE_ICON_COLOR) or "#71717A")
+        icon_color = self._resolve_token_color(index.data(ROLE_ICON_COLOR), fallback=self._muted_color).name()
         primary_color_raw = index.data(ROLE_PRIMARY_COLOR)
 
         opt = QStyleOptionViewItem(option)
@@ -521,6 +575,13 @@ class TwoLineItemDelegate(QStyledItemDelegate):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rect = opt.rect.adjusted(12, 8, -12, -8)
         is_selected = bool(opt.state & QStyle.StateFlag.State_Selected)
+
+        if is_selected and index.column() in (0, 1):
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._accent_color)
+            bar_h = max(16.0, float(opt.rect.height()) - 14.0)
+            bar_y = float(opt.rect.top()) + (float(opt.rect.height()) - bar_h) / 2.0
+            painter.drawRoundedRect(QRectF(float(opt.rect.left()) + 2.0, bar_y, 3.0, bar_h), 1.5, 1.5)
 
         if icon_name:
             badge_sz = 32
@@ -544,9 +605,9 @@ class TwoLineItemDelegate(QStyledItemDelegate):
             s_color = self._dimmed_color
         else:
             if primary_color_raw:
-                p_color = QColor(str(primary_color_raw))
+                p_color = self._resolve_token_color(primary_color_raw, fallback=opt.palette.text().color())
             else:
-                p_color = opt.palette.highlightedText().color() if is_selected else opt.palette.text().color()
+                p_color = opt.palette.text().color()
             s_color = self._muted_color
 
         top_h = rect.height() // 2 if subtitle else rect.height()
@@ -1008,3 +1069,408 @@ class ClipDrawerFrame(QFrame):
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
         self._sync_inner_geometry()
+
+
+_OFFSET_INPUT_RE = re.compile(r"^[+-]?\d*(?:\.\d{0,2})?$")
+
+
+class StyledMenu(QMenu):
+    """QMenu with translucent frameless window flags so rounded QSS borders never clip corners on Windows."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowFlags(
+            self.windowFlags()
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+
+class SafeComboBox(QComboBox):
+    """QComboBox that ignores accidental mouse-wheel changes and renders clean unclipped rounded popups."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._popup_configured = False
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        event.ignore()
+
+    def _configure_popup_frame(self) -> None:
+        view = self.view()
+        if view is not None:
+            view.setFrameShape(QFrame.Shape.NoFrame)
+            view.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
+            container = view.parentWidget()
+            if container is not None and not self._popup_configured:
+                container.setObjectName("ComboPopupContainer")
+                container.setWindowFlags(
+                    container.windowFlags()
+                    | Qt.WindowType.FramelessWindowHint
+                    | Qt.WindowType.NoDropShadowWindowHint
+                )
+                container.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+                container.setFrameShape(QFrame.Shape.NoFrame)
+                lay = container.layout()
+                if lay is not None:
+                    lay.setContentsMargins(0, 0, 0, 0)
+                    lay.setSpacing(0)
+                self._popup_configured = True
+
+    def showPopup(self) -> None:
+        self._configure_popup_frame()
+        super().showPopup()
+        view = self.view()
+        if view is None:
+            return
+        container = view.parentWidget()
+        if container is None:
+            return
+        visible_count = min(self.count(), self.maxVisibleItems())
+        if visible_count > 0:
+            row_h = max(28, view.sizeHintForRow(0))
+            # Account for QSS 4px top+bottom padding + 1px top+bottom border + 2px clearance
+            needed_h = visible_count * row_h + 12
+            if container.height() < needed_h:
+                container.resize(container.width(), needed_h)
+                view.resize(container.size())
+        combo_bottom = self.mapToGlobal(QPoint(0, self.height())).y()
+        if container.y() >= combo_bottom - 2:
+            container.move(container.x(), combo_bottom + 2)
+
+
+class SafeDoubleSpinBox(QDoubleSpinBox):
+    """QDoubleSpinBox that ignores mouse wheel when not focused to prevent accidental edits."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        if not self.hasFocus():
+            event.ignore()
+            return
+        super().wheelEvent(event)
+
+
+class QualityBadgeButton(QPushButton):
+    """Color-coded quality badge with an integrated source dropdown when multiple sources exist."""
+
+    option_selected = Signal(int)
+
+    def __init__(self, text: str = "未選取歌曲", parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self.setObjectName("QualityBadge")
+        self.setProperty("qualityState", "neutral")
+        self.setProperty("hasDropdown", "false")
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self._options: list[tuple[str, Any]] = []
+        self._current_index: int = -1
+        self.clicked.connect(self._on_clicked)
+
+    @property
+    def has_dropdown(self) -> bool:
+        return len(self._options) >= 2
+
+    def option_count(self) -> int:
+        return len(self._options)
+
+    def current_index(self) -> int:
+        return self._current_index
+
+    def option_text(self, index: int) -> str:
+        if 0 <= index < len(self._options):
+            return self._options[index][0]
+        return ""
+
+    def option_data(self, index: int) -> Any:
+        if 0 <= index < len(self._options):
+            return self._options[index][1]
+        return None
+
+    def set_options(self, items: list[tuple[str, Any]], current_index: int = 0) -> None:
+        self._options = list(items)
+        if not self._options:
+            self._current_index = -1
+        else:
+            self._current_index = current_index if 0 <= current_index < len(self._options) else 0
+        flag = "true" if self.has_dropdown else "false"
+        if self.property("hasDropdown") != flag:
+            self.setProperty("hasDropdown", flag)
+            self.style().unpolish(self)
+            self.style().polish(self)
+        self.setCursor(Qt.CursorShape.PointingHandCursor if self.has_dropdown else Qt.CursorShape.ArrowCursor)
+        self.update()
+
+    def select_option(self, index: int, *, emit: bool = True) -> None:
+        if not (0 <= index < len(self._options)):
+            return
+        self._current_index = index
+        self.update()
+        if emit:
+            self.option_selected.emit(index)
+
+    def build_menu(self) -> QMenu:
+        menu = StyledMenu(self)
+        menu.setMinimumWidth(max(240, self.width()))
+        check_hex = self.palette().text().color().name()
+        blank_pm = QPixmap(14, 14)
+        blank_pm.fill(Qt.GlobalColor.transparent)
+        blank_icon = QIcon(blank_pm)
+        check_icon = make_icon("check", check_hex, size=14)
+        for idx, (label, _data) in enumerate(self._options):
+            icon = check_icon if idx == self._current_index else blank_icon
+            act = menu.addAction(icon, label)
+            act.triggered.connect(lambda _checked=False, i=idx: self.select_option(i, emit=True))
+        return menu
+
+    def _on_clicked(self) -> None:
+        if not self.has_dropdown:
+            return
+        menu = self.build_menu()
+        pos = self.mapToGlobal(QPoint(0, self.height() + 4))
+        menu.exec(pos)
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        _ = event
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        opt = QStyleOptionButton()
+        self.initStyleOption(opt)
+        opt.text = ""
+        self.style().drawControl(QStyle.ControlElement.CE_PushButtonBevel, opt, p, self)
+
+        left_pad = 10
+        right_pad = 28 if self.has_dropdown else 10
+        text_rect = QRect(left_pad, 0, max(0, self.width() - left_pad - right_pad), self.height())
+        fg = opt.palette.buttonText().color()
+        p.setPen(fg)
+        p.setFont(self.font())
+        fm = QFontMetrics(self.font())
+        elided = fm.elidedText(self.text(), Qt.TextElideMode.ElideRight, text_rect.width())
+        p.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided)
+
+        if self.has_dropdown:
+            pm = make_pixmap("chevron_down", fg.name(), size=12)
+            p.drawPixmap(self.width() - 22, (self.height() - 12) // 2, pm)
+        p.end()
+
+
+class LyricOffsetSpinBox(SafeDoubleSpinBox):
+    """Compact 28px lyric delay adjuster: defaults to +0s, 0.1s per step, supports manual input."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("CompactSpin")
+        self.setRange(-60.0, 60.0)
+        self.setDecimals(1)
+        self.setSingleStep(0.1)
+        self.setSuffix("s")
+        self.setKeyboardTracking(False)
+        self.setFixedWidth(84)
+        self.setAccessibleName("歌詞時間延遲（秒）")
+        self.setToolTip("歌詞時間延遲（正值延後、負值提前，每步 0.1s，可直接輸入）")
+        self.setValue(0.0)
+
+    def textFromValue(self, value: float) -> str:
+        if abs(value) < 1e-6:
+            return "+0"
+        return f"{value:+.1f}"
+
+    def valueFromText(self, text: str) -> float:
+        raw = text.strip()
+        if raw.endswith(("s", "S")):
+            raw = raw[:-1].strip()
+        if not raw or raw in ("+", "-", ".", "+.", "-."):
+            return 0.0
+        try:
+            val = float(raw)
+        except ValueError:
+            return 0.0
+        return 0.0 if abs(val) < 1e-6 else round(val, 1)
+
+    def validate(self, text: str, pos: int) -> tuple[QValidator.State, str, int]:
+        raw = text.strip()
+        if raw.endswith(("s", "S")):
+            raw = raw[:-1].strip()
+        if raw in ("", "+", "-", ".", "+.", "-."):
+            return (QValidator.State.Intermediate, text, pos)
+        if not _OFFSET_INPUT_RE.fullmatch(raw):
+            return (QValidator.State.Invalid, text, pos)
+        if raw.endswith("."):
+            return (QValidator.State.Intermediate, text, pos)
+        try:
+            val = float(raw)
+        except ValueError:
+            return (QValidator.State.Invalid, text, pos)
+        if val < self.minimum() or val > self.maximum():
+            return (QValidator.State.Intermediate, text, pos)
+        return (QValidator.State.Acceptable, text, pos)
+
+    def stepBy(self, steps: int) -> None:
+        cur_tenths = round(self.value() * 10)
+        next_val = max(self.minimum(), min(self.maximum(), (cur_tenths + int(steps)) / 10.0))
+        if abs(next_val) < 1e-6:
+            next_val = 0.0
+        self.setValue(next_val)
+
+
+class SearchHistoryPopup(QFrame):
+    """In-window floating dropdown showing recent searches with click-to-search, per-item remove, and scrolling."""
+
+    MAX_VISIBLE_ROWS = 6
+    ROW_HEIGHT = 32
+
+    query_selected = Signal(str)
+    query_removed = Signal(str)
+    clear_all_requested = Signal()
+
+    def __init__(self, host: QWidget) -> None:
+        super().__init__(host)
+        self._host = host
+        self.setObjectName("SearchHistoryPopup")
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.hide()
+
+        self._anchor: QWidget | None = None
+        self._icon_color = "#71717A"
+        self._queries: list[str] = []
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        self._header = QFrame()
+        self._header.setObjectName("SearchHistoryHeader")
+        self._header.setFixedHeight(28)
+        hdr = QHBoxLayout(self._header)
+        hdr.setContentsMargins(10, 0, 8, 0)
+        hdr.setSpacing(8)
+        hdr_title = QLabel("最近搜尋")
+        hdr_title.setObjectName("MutedLabel")
+        self.clear_all_btn = QPushButton("清除全部")
+        self.clear_all_btn.setObjectName("SearchHistoryClearBtn")
+        self.clear_all_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.clear_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clear_all_btn.clicked.connect(self.clear_all_requested.emit)
+        hdr.addWidget(hdr_title)
+        hdr.addStretch(1)
+        hdr.addWidget(self.clear_all_btn)
+        root.addWidget(self._header)
+
+        self.list_widget = QListWidget()
+        self.list_widget.setObjectName("SearchHistoryList")
+        self.list_widget.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list_widget.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
+        self.list_widget.setUniformItemSizes(True)
+        self.list_widget.itemClicked.connect(self._on_item_clicked)
+        root.addWidget(self.list_widget, 1)
+
+    @property
+    def anchor_widget(self) -> QWidget | None:
+        return self._anchor
+
+    def set_icon_color(self, color_hex: str) -> None:
+        self._icon_color = color_hex
+        if self._queries:
+            self._rebuild_rows(self._queries)
+
+    def current_query(self) -> str:
+        item = self.list_widget.currentItem()
+        if item is None:
+            return ""
+        return str(item.data(Qt.ItemDataRole.UserRole) or "")
+
+    def move_selection(self, delta: int) -> None:
+        count = self.list_widget.count()
+        if count <= 0:
+            return
+        cur = self.list_widget.currentRow()
+        if cur < 0:
+            nxt = 0 if delta > 0 else count - 1
+        else:
+            nxt = (cur + delta) % count
+        self.list_widget.setCurrentRow(nxt)
+
+    def _rebuild_rows(self, queries: list[str], *, popup_width: int | None = None) -> None:
+        self._queries = list(queries)
+        self.list_widget.clear()
+        clock_pm = make_pixmap("clock", self._icon_color, size=14)
+        remove_icon = make_icon("x", self._icon_color, size=12)
+        eff_w = popup_width if popup_width is not None else max(240, self.width())
+        max_text_w = max(80, eff_w - 72)
+        fm = QFontMetrics(self.font())
+
+        for query in self._queries:
+            item = QListWidgetItem()
+            item.setData(Qt.ItemDataRole.UserRole, query)
+            item.setToolTip(query)
+            item.setSizeHint(QSize(0, self.ROW_HEIGHT))
+            self.list_widget.addItem(item)
+
+            row_w = QWidget()
+            row_w.setObjectName("TransparentWrap")
+            row_w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            row_w.setCursor(Qt.CursorShape.PointingHandCursor)
+            row = QHBoxLayout(row_w)
+            row.setContentsMargins(8, 0, 4, 0)
+            row.setSpacing(8)
+
+            icon_lbl = QLabel()
+            icon_lbl.setFixedSize(16, 16)
+            icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            icon_lbl.setPixmap(clock_pm)
+            icon_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+            elided = fm.elidedText(query, Qt.TextElideMode.ElideRight, max_text_w)
+            text_lbl = QLabel(elided)
+            text_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            text_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+            rm_btn = QPushButton()
+            rm_btn.setObjectName("HistoryRowRemoveBtn")
+            rm_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            rm_btn.setFixedSize(22, 22)
+            rm_btn.setIcon(remove_icon)
+            rm_btn.setIconSize(QSize(12, 12))
+            rm_btn.setToolTip("移除此筆紀錄")
+            rm_btn.setAccessibleName(f"移除搜尋紀錄 {query}")
+            rm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            rm_btn.clicked.connect(lambda _checked=False, q=query: self.query_removed.emit(q))
+
+            row.addWidget(icon_lbl)
+            row.addWidget(text_lbl, 1)
+            row.addWidget(rm_btn)
+            self.list_widget.setItemWidget(item, row_w)
+
+        self.list_widget.setCurrentRow(-1)
+        visible_rows = min(len(self._queries), self.MAX_VISIBLE_ROWS)
+        list_h = visible_rows * self.ROW_HEIGHT + 8
+        self.list_widget.setFixedHeight(list_h)
+        self.setFixedHeight(self._header.height() + list_h + 2)
+
+    def show_for(self, anchor: QWidget, queries: list[str]) -> bool:
+        if not queries:
+            self.hide()
+            return False
+        self._anchor = anchor
+        width = max(240, anchor.width())
+        self.setFixedWidth(width)
+        self._rebuild_rows(queries, popup_width=width)
+        pos = anchor.mapTo(self._host, QPoint(0, anchor.height() + 4))
+        max_x = max(8, self._host.width() - width - 8)
+        self.move(max(8, min(pos.x(), max_x)), pos.y())
+        if not self.isVisible():
+            self.show()
+        self.raise_()
+        return True
+
+    def _on_item_clicked(self, item: QListWidgetItem) -> None:
+        q = str(item.data(Qt.ItemDataRole.UserRole) or "").strip()
+        if q:
+            self.hide()
+            self.query_selected.emit(q)

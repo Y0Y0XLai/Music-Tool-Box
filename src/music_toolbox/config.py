@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -105,6 +107,9 @@ def _parse_int_clamped(raw: Any, default: int, *, low: int, high: int) -> int:
     return max(low, min(high, val))
 
 
+SEARCH_HISTORY_LIMIT = 15
+
+
 def _parse_search_history(raw: Any) -> list[str]:
     if not isinstance(raw, list):
         return []
@@ -118,7 +123,7 @@ def _parse_search_history(raw: Any) -> list[str]:
             continue
         seen.add(cleaned)
         out.append(cleaned)
-        if len(out) >= 10:
+        if len(out) >= SEARCH_HISTORY_LIMIT:
             break
     return out
 
@@ -258,3 +263,70 @@ def save_settings(settings: AppSettings, path: Path | None = None) -> Path:
     payload = json.dumps(settings_to_dict(settings, app_root=target.parent), ensure_ascii=False, indent=2) + "\n"
     target.write_text(payload, encoding="utf-8")
     return target
+
+
+def _clear_directory_contents(directory: Path) -> tuple[int, int]:
+    removed = 0
+    freed = 0
+    if not directory.is_dir():
+        return 0, 0
+    for entry in list(directory.iterdir()):
+        try:
+            if entry.is_file() or entry.is_symlink():
+                size = entry.stat().st_size if entry.is_file() else 0
+                entry.unlink(missing_ok=True)
+                removed += 1
+                freed += size
+            elif entry.is_dir():
+                sub_files = [p for p in entry.rglob("*") if p.is_file()]
+                sub_bytes = sum(p.stat().st_size for p in sub_files)
+                shutil.rmtree(entry, ignore_errors=False)
+                removed += max(1, len(sub_files))
+                freed += sub_bytes
+        except Exception:
+            continue
+    return removed, freed
+
+
+def clear_app_caches(
+    *,
+    temp_root: Path | None = None,
+    include_lddc: bool = True,
+) -> tuple[int, int]:
+    """Remove temporary UI/update artifacts and optional LDDC lyrics cache without touching user data."""
+    base_tmp = temp_root if temp_root is not None else Path(tempfile.gettempdir())
+    removed_total = 0
+    freed_total = 0
+
+    for sub in ("music_toolbox_ui_icons", "music_toolbox_updates"):
+        rem, freed = _clear_directory_contents(base_tmp / sub)
+        removed_total += rem
+        freed_total += freed
+
+    if include_lddc:
+        try:
+            from LDDC.common.data.cache import cache as lddc_cache
+            from LDDC.common.paths import cache_dir as lddc_cache_dir, log_dir as lddc_log_dir
+
+            cache_path = Path(lddc_cache_dir)
+            before_bytes = (
+                sum(p.stat().st_size for p in cache_path.rglob("*") if p.is_file())
+                if cache_path.is_dir()
+                else 0
+            )
+            cleared_entries = int(lddc_cache.clear() or 0)
+            after_bytes = (
+                sum(p.stat().st_size for p in cache_path.rglob("*") if p.is_file())
+                if cache_path.is_dir()
+                else 0
+            )
+            removed_total += cleared_entries
+            freed_total += max(0, before_bytes - after_bytes)
+
+            log_rem, log_freed = _clear_directory_contents(Path(lddc_log_dir))
+            removed_total += log_rem
+            freed_total += log_freed
+        except Exception:
+            pass
+
+    return removed_total, freed_total

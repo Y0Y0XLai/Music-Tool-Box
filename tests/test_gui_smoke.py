@@ -188,18 +188,22 @@ def test_main_window_and_settings_smoke(tmp_path: Path, monkeypatch) -> None:
     win._clear_gd_queue()
     assert len(win._gd_queue) == 0
 
-    # Lyric time-offset adjustment & reset + live sync line highlight
+    # Lyric time-offset spinbox adjustment, manual input, reset, & live sync line highlight
     win.lyric_combo.setCurrentIndex(0)
     win.lyric_style_combo.setCurrentIndex(enh_idx)
     app.processEvents()
-    assert win.offset_reset_btn.text() == "0.0s"
-    win.offset_p100_btn.click()
+    assert win.lyric_offset_spin.text() == "+0s"
+    win.lyric_offset_spin.stepUp()
     app.processEvents()
-    assert win.offset_reset_btn.text() == "+0.1s"
+    assert win.lyric_offset_spin.text() == "+0.1s"
     assert "<00:01.100>嗚呼" in win.lyrics_edit.toPlainText()
-    win.offset_reset_btn.click()
+    win.lyric_offset_spin.setValue(0.5)
     app.processEvents()
-    assert win.offset_reset_btn.text() == "0.0s"
+    assert win.lyric_offset_spin.text() == "+0.5s"
+    assert "<00:01.500>嗚呼" in win.lyrics_edit.toPlainText()
+    win.lyric_offset_spin.setValue(0.0)
+    app.processEvents()
+    assert win.lyric_offset_spin.text() == "+0s"
     assert "<00:01.000>嗚呼" in win.lyrics_edit.toPlainText()
 
     # Live sync lyric highlight (simulate playing position)

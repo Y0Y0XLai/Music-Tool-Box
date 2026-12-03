@@ -265,6 +265,15 @@ def _draw_glyph(p: QPainter, name: str, color_hex: str) -> None:
         p.drawLine(QPointF(6.5, 9.5), QPointF(12.0, 15.0))
         p.drawLine(QPointF(12.0, 15.0), QPointF(17.5, 9.5))
 
+    elif name == "chevron_right":
+        p.drawLine(QPointF(9.5, 6.5), QPointF(15.0, 12.0))
+        p.drawLine(QPointF(15.0, 12.0), QPointF(9.5, 17.5))
+
+    elif name == "clock":
+        p.drawEllipse(QRectF(4.0, 4.0, 16.0, 16.0))
+        p.drawLine(QPointF(12.0, 7.5), QPointF(12.0, 12.0))
+        p.drawLine(QPointF(12.0, 12.0), QPointF(15.2, 14.0))
+
     elif name == "terminal":
         p.drawRoundedRect(QRectF(3.5, 4.5, 17.0, 15.0), 2.5, 2.5)
         p.drawLine(QPointF(7.5, 9.5), QPointF(10.5, 12.0))

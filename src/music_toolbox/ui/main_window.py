@@ -110,6 +110,7 @@ class MainWindow(
         self._suppress_table_select = False
         self._suppress_batch_events = False
         self._suppress_editor_sync = False
+        self._suppress_history_popup = False
         self._force_quit = False
         self._tray_notified_once = False
         self._tray_icon: QSystemTrayIcon | None = None
@@ -141,6 +142,7 @@ class MainWindow(
         self._slider_dragging = False
         self._last_highlighted_line: int | None = None
         self._lyric_ts_cache: list[tuple[float, int]] | None = None
+        self._raw_lyric_offset_ms = 0
         self.audio_player = AudioPreviewPlayer(parent=self)
 
         self.setWindowTitle("Music Tool Box")
@@ -155,7 +157,7 @@ class MainWindow(
         self._build_ui()
         self.toast = ToastManager(self)
         self.drop_overlay = DropOverlay(self)
-        self._setup_search_completer()
+        self._setup_search_history_popup()
         self._init_tray()
         self._setup_shortcuts()
         self.audio_player.state_changed.connect(self._on_preview_state_changed)
@@ -523,6 +525,7 @@ class MainWindow(
                     )
                 return
 
+        self._hide_search_history_popup()
         self._adaptive_theme_timer.stop()
         is_max = bool(self.isMaximized())
         geo = self.normalGeometry() if is_max else self.geometry()

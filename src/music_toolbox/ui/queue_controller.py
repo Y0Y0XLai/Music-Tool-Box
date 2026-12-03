@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QTableWidgetItem
+from PySide6.QtWidgets import QApplication, QMessageBox, QTableWidgetItem
 
 from ..formatting import format_bytes, format_speed
 from ..models import GDQueueItem
@@ -17,6 +17,7 @@ from .widgets import (
     ROLE_PROGRESS,
     ROLE_SUBTITLE,
     ROLE_TASK_STATE,
+    StyledMenu,
 )
 
 
@@ -96,14 +97,13 @@ class _QueueMixin:
     def _update_queue_row(self, row: int, item: GDQueueItem) -> None:
         if not (0 <= row < self.queue_table.rowCount()):
             return
-        pal = self._palette
         t = item.track
         is_hires = self._is_hires_queue_item(item)
         main_item = QTableWidgetItem(t.name)
         main_item.setData(ROLE_PRIMARY, t.name)
         main_item.setData(ROLE_SUBTITLE, f"{t.artist_str or '未知歌手'} · {t.source_label}")
         main_item.setData(ROLE_ICON_NAME, "disc" if is_hires else "music")
-        main_item.setData(ROLE_ICON_COLOR, pal.info if is_hires else pal.muted)
+        main_item.setData(ROLE_ICON_COLOR, "accent" if is_hires else "muted")
         self.queue_table.setItem(row, 0, main_item)
 
         qual_txt = item.quality_text or (format_bytes(item.total_bytes) if item.total_bytes > 0 else "—")
@@ -122,23 +122,23 @@ class _QueueMixin:
                 if (item.downloaded_bytes > 0 and item.total_bytes > 0)
                 else "正在解析音訊串流"
             )
-            stat_color = pal.info
+            stat_color = "accent"
         elif prog_state == "done":
             stat_primary = "已完成"
             stat_sub = item.output_path.name if item.output_path is not None else ""
-            stat_color = pal.success
+            stat_color = "success"
         elif prog_state == "error":
             stat_primary = "已取消" if item.status == "已取消" else "失敗"
             stat_sub = item.error or item.status.replace("失敗：", "")
-            stat_color = pal.error
+            stat_color = "error"
         elif prog_state == "skipped":
             stat_primary = "已跳過"
             stat_sub = item.output_path.name if item.output_path is not None else "檔案已存在"
-            stat_color = pal.warning
+            stat_color = "warning"
         else:
             stat_primary = "等待中"
             stat_sub = ""
-            stat_color = pal.muted
+            stat_color = "muted"
 
         stat_item = QTableWidgetItem(stat_primary)
         stat_item.setData(ROLE_PRIMARY, stat_primary)
@@ -280,7 +280,7 @@ class _QueueMixin:
             return
         item = self._gd_queue[row]
         queue_busy = self._workers.is_queue_busy
-        menu = QMenu(self)
+        menu = StyledMenu(self)
         act_retry = menu.addAction("立即下載 / 重試此任務")
         act_retry.setEnabled(not queue_busy)
         act_reveal = menu.addAction("在檔案總管中顯示") if (item.output_path and item.output_path.exists()) else None

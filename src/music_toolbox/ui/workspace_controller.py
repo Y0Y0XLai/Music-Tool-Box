@@ -7,7 +7,7 @@ from typing import Any
 
 from PySide6.QtCore import QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QDragEnterEvent, QDropEvent
-from PySide6.QtWidgets import QApplication, QFileDialog, QMenu, QMessageBox, QTableWidgetItem
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QTableWidgetItem
 
 from ..audio_probe import parse_filename_query, read_local_audio_info
 from ..config import save_settings
@@ -19,7 +19,7 @@ from .main_window_builders import SUPPORTED_IMAGE_EXTS
 from .queue_controller import _queue_item_state
 from .settings_dialog import SettingsDialog
 from .theme import extract_cover_accent
-from .widgets import ROLE_DIMMED, ROLE_ICON_COLOR, ROLE_ICON_NAME, ROLE_PRIMARY, ROLE_SUBTITLE
+from .widgets import ROLE_DIMMED, ROLE_ICON_COLOR, ROLE_ICON_NAME, ROLE_PRIMARY, ROLE_SUBTITLE, StyledMenu
 
 
 class _WorkspaceMixin:
@@ -28,6 +28,7 @@ class _WorkspaceMixin:
     # --- Mode Switching & Inline Filtering ---
 
     def set_mode(self, mode: str) -> None:
+        self._hide_search_history_popup()
         if self._mode == "batch" and mode != "batch":
             self._sync_right_pane_to_active_batch_item()
         if mode != self._mode:
@@ -400,10 +401,12 @@ class _WorkspaceMixin:
     # --- Search & Candidate Loading ---
 
     def trigger_search(self) -> None:
+        self._hide_search_history_popup()
         if self._mode == "local":
             kw = self.local_search_input.text().strip()
             if not kw:
                 return
+            self._record_search_history(kw)
             _, exp_artist, exp_title = (
                 parse_filename_query(self._local_audio_path) if self._local_audio_path else (kw, None, None)
             )
@@ -465,7 +468,7 @@ class _WorkspaceMixin:
             main_item.setData(ROLE_ICON_NAME, "disc" if t.source == "joox" else "music")
             main_item.setData(
                 ROLE_ICON_COLOR,
-                pal.muted if t.is_variant_penalized else (pal.info if t.source == "joox" else pal.accent),
+                "muted" if t.is_variant_penalized else "accent",
             )
 
             src_item = QTableWidgetItem(t.source_label)
@@ -484,6 +487,16 @@ class _WorkspaceMixin:
             self._refresh_filter_bars()
             self.apply_sidebar_filter(self._source_filter)
 
+    def _sync_candidate_table_selection(self, track: GDTrack) -> None:
+        target_key = (track.source, track.id)
+        for row, cand in enumerate(self._candidates):
+            if (cand.source, cand.id) == target_key:
+                if self.candidate_table.currentRow() != row:
+                    self._suppress_table_select = True
+                    self.candidate_table.selectRow(row)
+                    self._suppress_table_select = False
+                return
+
     def _on_candidate_selected(self) -> None:
         if self._suppress_table_select:
             return
@@ -492,7 +505,10 @@ class _WorkspaceMixin:
             return
         row = self.candidate_table.currentRow()
         if 0 <= row < len(self._candidates):
-            self._load_candidate_bundle(self._candidates[row])
+            clicked = self._candidates[row]
+            if self._mode == "gd" and self._select_probed_counterpart(clicked):
+                return
+            self._load_candidate_bundle(clicked)
 
     def _selected_candidate_rows(self) -> list[int]:
         sel_model = self.candidate_table.selectionModel()
@@ -511,7 +527,7 @@ class _WorkspaceMixin:
         if row not in rows:
             rows = [row]
 
-        menu = QMenu(self)
+        menu = StyledMenu(self)
         act_preview = menu.addAction("載入並預覽詳情")
         act_queue = menu.addAction(f"加入下載佇列（{len(rows)} 首）") if self._mode == "gd" else None
         act_copy = menu.addAction("複製「歌手 - 歌名」")

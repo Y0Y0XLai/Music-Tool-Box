@@ -8,12 +8,12 @@ from typing import Any
 
 from PySide6.QtCore import QUrl, Qt
 from PySide6.QtGui import QColor, QDesktopServices
-from PySide6.QtWidgets import QFileDialog, QInputDialog, QMenu, QMessageBox, QTableWidgetItem
+from PySide6.QtWidgets import QFileDialog, QInputDialog, QMessageBox, QTableWidgetItem
 
 from ..audio_probe import parse_filename_query, read_local_audio_info
 from ..models import BatchItem, GDQueueItem, TrackBundle
 from ..pipeline import scan_audio_folder
-from .widgets import ROLE_ICON_COLOR, ROLE_ICON_NAME, ROLE_PRIMARY, ROLE_SUBTITLE
+from .widgets import ROLE_ICON_COLOR, ROLE_ICON_NAME, ROLE_PRIMARY, ROLE_SUBTITLE, StyledMenu
 
 
 def _batch_item_state(item: BatchItem) -> str:
@@ -101,23 +101,38 @@ class _BatchMixin:
             chk_item.setCheckState(Qt.CheckState.Checked if item.checked else Qt.CheckState.Unchecked)
 
         is_hires = bool(item.bundle and item.bundle.local_quality and item.bundle.local_quality.is_24bit_lossless)
+        st = _batch_item_state(item)
         main_cell = QTableWidgetItem(item.audio_path.name)
         main_cell.setData(ROLE_PRIMARY, item.audio_path.name)
         main_cell.setData(ROLE_SUBTITLE, self._batch_match_summary(item))
         main_cell.setData(ROLE_ICON_NAME, "disc" if is_hires else "music")
-        main_cell.setData(ROLE_ICON_COLOR, pal.success if _batch_item_state(item) == "done" else pal.muted)
+        main_cell.setData(ROLE_ICON_COLOR, {"done": "success", "ready": "accent"}.get(st, "muted"))
         self.batch_table.setItem(row, 1, main_cell)
         self.batch_table.setItem(row, 2, QTableWidgetItem(self._batch_lyric_summary(item)))
 
         status_item = QTableWidgetItem(item.status)
-        st = _batch_item_state(item)
-        status_color = {"failed": pal.error, "done": pal.success, "ready": pal.info}.get(st)
+        status_color = {"failed": pal.error, "done": pal.success, "ready": pal.accent}.get(st)
         if item.status.startswith("已跳過"):
             status_color = pal.warning
         if status_color:
             status_item.setForeground(QColor(status_color))
         self.batch_table.setItem(row, 3, status_item)
         self._suppress_batch_events = False
+
+    def _retheme_batch_status_colors(self) -> None:
+        pal = self._palette
+        for row, item in enumerate(self._batch_items):
+            if row >= self.batch_table.rowCount():
+                break
+            status_item = self.batch_table.item(row, 3)
+            if status_item is None:
+                continue
+            st = _batch_item_state(item)
+            status_color = {"failed": pal.error, "done": pal.success, "ready": pal.accent}.get(st)
+            if item.status.startswith("已跳過"):
+                status_color = pal.warning
+            if status_color:
+                status_item.setForeground(QColor(status_color))
 
     def _on_batch_cell_changed(self, row: int, col: int) -> None:
         if self._suppress_batch_events or col != 0 or not (0 <= row < len(self._batch_items)):
@@ -215,6 +230,7 @@ class _BatchMixin:
         self.track_num_edit.setText("")
         self.year_edit.setText("")
         self.album_artist_edit.setText("")
+        self.quality_badge.set_options([])
         self._set_cover(None)
         self._populate_lyric_candidates([], None)
         local_dur: float | None = None
@@ -231,6 +247,7 @@ class _BatchMixin:
         except Exception:
             self.quality_badge.setText(f"本地音檔：{item.audio_path.name}")
             self._set_widget_prop(self.quality_badge, "qualityState", "neutral")
+        self.quality_badge.setToolTip(self.quality_badge.text())
         self.selection_note_label.setText(item.error or "")
         self.selection_note_label.setVisible(bool(item.error))
         self._update_preview_source(str(item.audio_path), local_dur)
@@ -285,7 +302,7 @@ class _BatchMixin:
         if not (0 <= row < len(self._batch_items)):
             return
         item = self._batch_items[row]
-        menu = QMenu(self)
+        menu = StyledMenu(self)
         act_custom = menu.addAction("自訂關鍵字重搜...")
         act_retry = menu.addAction("重試自動匹配此首")
         act_toggle = menu.addAction("切換勾選狀態")

@@ -570,12 +570,13 @@ def build_app_qss(
     accent_pressed = _darken_hex(accent, 0.78)
     accent_disabled = _tint_rgba(accent, 0.45)
     accent_tint = _tint_rgba(accent, 0.14 if pal.is_dark else 0.09)
-    row_sel = _tint_rgba(accent, 0.18 if pal.is_dark else 0.11)
+    row_sel = _tint_rgba(accent, 0.24 if pal.is_dark else 0.14)
+    row_sel_inactive = _tint_rgba(accent, 0.18 if pal.is_dark else 0.10)
     row_sel_fg = pal.text
 
     if pal.is_dark:
-        hi_res_bg, hi_res_fg, hi_res_bd = "#064E3B", "#6EE7B7", "#059669"
-        std_bg, std_fg, std_bd = "#451A03", "#FCD34D", "#B45309"
+        hi_res_bg, hi_res_fg, hi_res_bd, hi_res_hover = "#064E3B", "#6EE7B7", "#059669", "#09634B"
+        std_bg, std_fg, std_bd, std_hover = "#451A03", "#FCD34D", "#B45309", "#5C2607"
         neutral_bg, neutral_fg, neutral_bd = pal.surface2, pal.muted, pal.border
         restored_bg, restored_fg, restored_bd = "#134E4A", "#5EEAD4", "#0D9488"
         line_bg, line_fg, line_bd = "#1E3A8A", "#BFDBFE", "#2563EB"
@@ -583,9 +584,11 @@ def build_app_qss(
         slider_groove = pal.border
         disabled_bg = pal.chrome
         disabled_fg = pal.text_tertiary
+        popup_bg = pal.surface2
+        popup_border = accent
     else:
-        hi_res_bg, hi_res_fg, hi_res_bd = "#DCFCE7", "#166534", "#86EFAC"
-        std_bg, std_fg, std_bd = "#FEF3C7", "#92400E", "#FCD34D"
+        hi_res_bg, hi_res_fg, hi_res_bd, hi_res_hover = "#DCFCE7", "#166534", "#86EFAC", "#BBF7D0"
+        std_bg, std_fg, std_bd, std_hover = "#FEF3C7", "#92400E", "#FCD34D", "#FDE68A"
         neutral_bg, neutral_fg, neutral_bd = pal.surface2, pal.muted, pal.border
         restored_bg, restored_fg, restored_bd = "#CCFBF1", "#115E59", "#5EEAD4"
         line_bg, line_fg, line_bd = "#DBEAFE", "#1E40AF", "#93C5FD"
@@ -593,6 +596,8 @@ def build_app_qss(
         slider_groove = "#D1D5DB"
         disabled_bg = pal.surface2
         disabled_fg = pal.text_tertiary
+        popup_bg = pal.card
+        popup_border = pal.border
 
     r_sm = pal.radius_sm
     r_md = pal.radius_md
@@ -802,19 +807,25 @@ QPushButton#StatusUpdateBtn:hover {{
     color: {accent_fg};
 }}
 QPushButton#MoreTagsToggle {{
-    background-color: transparent;
-    color: {pal.muted};
-    border: none;
-    border-radius: {r_sm}px;
-    padding: 0px 4px;
-    min-height: 20px;
-    max-height: 20px;
+    background-color: {pal.surface2};
+    color: {pal.text};
+    border: 1px solid {pal.hairline};
+    border-radius: {r_md}px;
+    padding: 0px 10px;
+    min-height: 26px;
+    max-height: 26px;
     font-size: 12px;
+    font-weight: 500;
     text-align: left;
 }}
 QPushButton#MoreTagsToggle:hover {{
+    background-color: {pal.hover};
+    border-color: {pal.border};
+}}
+QPushButton#MoreTagsToggle:checked {{
+    background-color: {pal.card};
+    border-color: {pal.border};
     color: {accent};
-    background-color: {pal.nav_hover};
 }}
 
 /* --- Unified 32px Inputs, Combos, Spinners & Tables --- */
@@ -912,10 +923,14 @@ QLineEdit[fieldChanged="true"] {{
 QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QDoubleSpinBox:focus {{
     border-color: {accent};
 }}
+QFrame#ComboPopupContainer {{
+    background: transparent;
+    border: none;
+}}
 QComboBox QAbstractItemView {{
-    background-color: {pal.card};
+    background-color: {popup_bg};
     color: {pal.text};
-    border: 1px solid {pal.border};
+    border: 1px solid {popup_border};
     border-radius: {r_md}px;
     padding: 4px;
     outline: 0;
@@ -944,6 +959,33 @@ QComboBox#CompactCombo {{
     min-height: 26px;
     max-height: 26px;
     border-radius: {r_md}px;
+    font-size: 12px;
+}}
+QDoubleSpinBox#CompactSpin {{
+    padding: 0px 22px 0px 8px;
+    min-height: 26px;
+    max-height: 26px;
+    border-radius: {r_md}px;
+    font-size: 12px;
+}}
+QDoubleSpinBox#CompactSpin::up-button, QDoubleSpinBox#CompactSpin::down-button {{
+    subcontrol-origin: border;
+    width: 20px;
+    border: none;
+    background: transparent;
+}}
+QDoubleSpinBox#CompactSpin::up-button {{
+    subcontrol-position: top right;
+    height: 14px;
+    border-top-right-radius: {r_md}px;
+}}
+QDoubleSpinBox#CompactSpin::down-button {{
+    subcontrol-position: bottom right;
+    height: 14px;
+    border-bottom-right-radius: {r_md}px;
+}}
+QDoubleSpinBox#CompactSpin::up-button:hover, QDoubleSpinBox#CompactSpin::down-button:hover {{
+    background-color: {pal.nav_hover};
 }}
 QTableWidget {{
     background-color: {pal.bg};
@@ -959,8 +1001,13 @@ QTableWidget::item {{
     border-bottom: 1px solid {pal.hairline};
     padding: 4px 8px;
 }}
-QTableWidget::item:selected {{
+QTableWidget::item:selected,
+QTableWidget::item:selected:active {{
     background-color: {row_sel};
+    color: {row_sel_fg};
+}}
+QTableWidget::item:selected:!active {{
+    background-color: {row_sel_inactive};
     color: {row_sel_fg};
 }}
 QHeaderView::section {{
@@ -1040,8 +1087,8 @@ QPushButton#IconToolBtn[iconOnly="true"] {{
 }}
 QPushButton#IconToolBtn[compact="true"] {{
     padding: 0px;
-    min-height: 26px;
-    max-height: 26px;
+    min-height: 24px;
+    max-height: 24px;
 }}
 QPushButton#FooterBtn {{
     background-color: {pal.card};
@@ -1070,31 +1117,6 @@ QPushButton#InlineBtn {{
     max-height: 26px;
     font-size: 12px;
     border-radius: {r_md}px;
-}}
-QFrame#SegmentedGroup {{
-    background-color: {pal.surface2};
-    border: 1px solid {pal.border};
-    border-radius: {r_md}px;
-}}
-QPushButton#SegmentBtn {{
-    background-color: transparent;
-    color: {pal.text};
-    border: none;
-    border-radius: {r_sm}px;
-    padding: 0px 6px;
-    min-height: 22px;
-    max-height: 22px;
-    font-size: 12px;
-}}
-QPushButton#SegmentBtn:hover {{
-    background-color: {pal.card};
-}}
-QPushButton#SegmentBtn:pressed {{
-    background-color: {pal.nav_selected};
-}}
-QPushButton#SegmentBtn:disabled {{
-    color: {disabled_fg};
-    background-color: transparent;
 }}
 QPushButton#PrimaryButton {{
     background-color: {accent};
@@ -1152,27 +1174,43 @@ QLabel#CoverPreview[hasCover="true"] {{
     border: none;
     background-color: transparent;
 }}
-QLabel#QualityBadge {{
+QPushButton#QualityBadge {{
     border-radius: {r_md}px;
-    padding: 0px 12px;
+    padding: 0px 10px;
     min-height: 28px;
     max-height: 28px;
     font-weight: 600;
+    text-align: left;
 }}
-QLabel#QualityBadge[qualityState="hi_res"] {{
+QPushButton#QualityBadge[qualityState="hi_res"],
+QPushButton#QualityBadge[qualityState="hi_res"]:hover,
+QPushButton#QualityBadge[qualityState="hi_res"]:pressed {{
     background-color: {hi_res_bg};
     color: {hi_res_fg};
     border: 1px solid {hi_res_bd};
 }}
-QLabel#QualityBadge[qualityState="standard"] {{
+QPushButton#QualityBadge[qualityState="hi_res"][hasDropdown="true"]:hover {{
+    background-color: {hi_res_hover};
+}}
+QPushButton#QualityBadge[qualityState="standard"],
+QPushButton#QualityBadge[qualityState="standard"]:hover,
+QPushButton#QualityBadge[qualityState="standard"]:pressed {{
     background-color: {std_bg};
     color: {std_fg};
     border: 1px solid {std_bd};
 }}
-QLabel#QualityBadge[qualityState="neutral"] {{
+QPushButton#QualityBadge[qualityState="standard"][hasDropdown="true"]:hover {{
+    background-color: {std_hover};
+}}
+QPushButton#QualityBadge[qualityState="neutral"],
+QPushButton#QualityBadge[qualityState="neutral"]:hover,
+QPushButton#QualityBadge[qualityState="neutral"]:pressed {{
     background-color: {neutral_bg};
     color: {neutral_fg};
     border: 1px solid {neutral_bd};
+}}
+QPushButton#QualityBadge[qualityState="neutral"][hasDropdown="true"]:hover {{
+    background-color: {pal.hover};
 }}
 QLabel#LyricBadge {{
     border-radius: {r_md}px;
@@ -1212,11 +1250,19 @@ QFrame#PreviewBar {{
     border: 1px solid {pal.hairline};
     border-radius: {r_md}px;
 }}
+QFrame#PreviewBar QPushButton#InlineBtn {{
+    padding: 0px 8px;
+}}
 QFrame#QueueBar {{
     background-color: transparent;
     border: none;
 }}
-QFrame#PreviewBar QSlider, QFrame#QueueBar QLabel {{
+QFrame#PreviewBar QSlider {{
+    background-color: transparent;
+    min-height: 24px;
+    max-height: 24px;
+}}
+QFrame#QueueBar QLabel {{
     background-color: transparent;
 }}
 QFrame#PreviewBar QSlider::groove:horizontal {{
@@ -1230,8 +1276,9 @@ QFrame#PreviewBar QSlider::sub-page:horizontal {{
 }}
 QFrame#PreviewBar QSlider::handle:horizontal {{
     background: {accent};
-    width: 16px;
-    height: 16px;
+    border: 2px solid {pal.surface2};
+    width: 12px;
+    height: 12px;
     margin: -6px 0;
     border-radius: {r_md}px;
 }}
@@ -1273,9 +1320,9 @@ QFrame#CoverLightboxCard {{
     border-radius: {r_lg}px;
 }}
 QListView {{
-    background-color: {pal.card};
+    background-color: {popup_bg};
     color: {pal.text};
-    border: 1px solid {pal.border};
+    border: 1px solid {popup_border};
     border-radius: {r_md}px;
     padding: 4px;
     outline: 0;
@@ -1375,12 +1422,65 @@ QListWidget#PaletteList::item:selected {{
     background-color: {row_sel};
     color: {pal.text};
 }}
+QFrame#SearchHistoryPopup {{
+    background-color: {popup_bg};
+    border: 1px solid {popup_border};
+    border-radius: {r_md}px;
+}}
+QFrame#SearchHistoryHeader {{
+    background-color: transparent;
+    border-bottom: 1px solid {pal.hairline};
+}}
+QPushButton#SearchHistoryClearBtn {{
+    background-color: transparent;
+    color: {pal.muted};
+    border: none;
+    border-radius: {r_sm}px;
+    padding: 0px 4px;
+    min-height: 20px;
+    max-height: 20px;
+    font-size: 12px;
+}}
+QPushButton#SearchHistoryClearBtn:hover {{
+    color: {accent};
+    background-color: {pal.nav_hover};
+}}
+QListWidget#SearchHistoryList {{
+    background-color: transparent;
+    border: none;
+    outline: 0;
+    padding: 4px;
+}}
+QListWidget#SearchHistoryList::item {{
+    min-height: 32px;
+    max-height: 32px;
+    padding: 0px;
+    border-radius: {r_sm}px;
+    background-color: transparent;
+}}
+QListWidget#SearchHistoryList::item:hover {{
+    background-color: {pal.nav_hover};
+}}
+QListWidget#SearchHistoryList::item:selected {{
+    background-color: {row_sel};
+}}
+QPushButton#HistoryRowRemoveBtn {{
+    background-color: transparent;
+    border: none;
+    border-radius: {r_sm}px;
+    padding: 0px;
+    min-height: 22px;
+    max-height: 22px;
+}}
+QPushButton#HistoryRowRemoveBtn:hover {{
+    background-color: {pal.hover};
+}}
 
 /* --- Menus & Scrollbars --- */
 QMenu {{
-    background-color: {pal.card};
+    background-color: {popup_bg};
     color: {pal.text};
-    border: 1px solid {pal.border};
+    border: 1px solid {popup_border};
     border-radius: {r_lg}px;
     padding: 4px;
 }}
@@ -1417,6 +1517,9 @@ QScrollBar::handle:vertical {{
 }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
     height: 0px;
+}}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
+    background: none;
 }}
 QCheckBox {{
     background-color: transparent;

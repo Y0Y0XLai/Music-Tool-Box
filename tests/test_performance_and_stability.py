@@ -14,9 +14,12 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest
 from LDDC.common.models import Artist, LyricInfo, Lyrics, LyricsData, LyricsLine, LyricsType, LyricsWord, SongInfo, Source
 from PIL import Image
+from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtGui import QColor, QWheelEvent
 from PySide6.QtWidgets import QApplication
 
 from music_toolbox import lyrics_service
+from music_toolbox.config import clear_app_caches
 from music_toolbox.gd_client import GDClient
 from music_toolbox.lyrics_service import (
     fetch_best_lyrics,
@@ -36,7 +39,9 @@ from music_toolbox.models import (
 )
 from music_toolbox.pipeline import MusicPipeline
 from music_toolbox.ui.main_window import MainWindow
-from music_toolbox.ui.theme import _prune_icon_cache_dir
+from music_toolbox.ui.settings_dialog import SettingsDialog
+from music_toolbox.ui.theme import _prune_icon_cache_dir, build_app_qss
+from music_toolbox.ui.widgets import ROLE_ICON_COLOR
 from music_toolbox.updater import install_update_and_restart
 
 
@@ -341,3 +346,232 @@ def test_temp_icon_pruning_and_update_package_cleanup(tmp_path: Path) -> None:
     assert script.is_file()
     assert not zip_path.exists()
     assert not upd_dir.exists()
+
+
+def test_audio_source_switcher_table_highlight_sync_and_cache_cleanup(tmp_path: Path, monkeypatch) -> None:
+    app = _get_app()
+    assert "QTableWidget::item:selected:!active" in build_app_qss(is_dark=True, preset="oled")
+    assert "QTableWidget::item:selected:!active" in build_app_qss(is_dark=False, preset="default")
+
+    win = MainWindow(
+        settings=AppSettings(output_dir=str(tmp_path / "out"), adaptive_accent=False),
+        settings_path=tmp_path / "settings.json",
+        tasks_path=tmp_path / "tasks.json",
+    )
+    win.show()
+    app.processEvents()
+    try:
+        q16 = AudioQualityInfo(is_flac=True, bits_per_sample=16, sample_rate_hz=44100, total_bytes=28_000_000, duration_sec=230.0)
+        q24 = AudioQualityInfo(is_flac=True, bits_per_sample=24, sample_rate_hz=44100, total_bytes=45_000_000, duration_sec=230.0)
+        t_ne = GDTrack(
+            id="ne_1",
+            name="Starboy (Explicit)",
+            artists=["The Weeknd", "Daft Punk"],
+            album="Starboy",
+            pic_id="p1",
+            lyric_id="l1",
+            source="netease",
+            audio_url="https://cdn.invalid/ne.flac",
+            quality=q16,
+        )
+        t_jx = GDTrack(
+            id="jx_1",
+            name="Starboy (Explicit)",
+            artists=["The Weeknd", "Daft Punk"],
+            album="Starboy",
+            pic_id="p2",
+            lyric_id="l2",
+            source="joox",
+            audio_url="https://cdn.invalid/jx.flac",
+            quality=q24,
+        )
+        win.populate_candidates([t_ne, t_jx])
+        win.candidate_table.selectRow(0)
+
+        # Auto-upgraded bundle from NetEase -> JOOX enables integrated quality badge dropdown, note, and syncs left highlight
+        bundle = TrackBundle(
+            selected_track=t_jx,
+            probed_counterparts=[t_ne, t_jx],
+            selection_note="已自動改選 JOOX 同曲更高音質（24-bit FLAC · 44.1 kHz · 42.9 MiB）",
+        )
+        win.apply_bundle_to_ui(bundle)
+        app.processEvents()
+
+        assert win.quality_badge.has_dropdown is True
+        assert win.quality_badge.property("hasDropdown") == "true"
+        assert win.quality_badge.property("qualityState") == "hi_res"
+        assert win.quality_badge.option_count() == 2
+        assert "24-bit 無損" in win.quality_badge.text()
+        assert "(JOOX)" in win.quality_badge.text()
+        menu = win.quality_badge.build_menu()
+        menu_texts = [act.text() for act in menu.actions()]
+        assert len(menu_texts) == 2
+        assert any("(JOOX)" in txt and "24-bit 無損" in txt for txt in menu_texts)
+        assert any("(網易雲)" in txt and "16-bit FLAC" in txt for txt in menu_texts)
+        assert win.selection_note_label.isVisible() is True
+        assert "已自動擇優" in win.selection_note_label.text()
+        assert win.candidate_table.currentRow() == 1
+
+        # Clicking the counterpart row in the table switches instantaneously without re-calling pipeline
+        called_load: list[str] = []
+        monkeypatch.setattr(win, "_load_candidate_bundle", lambda tr: called_load.append(tr.id))
+        win.candidate_table.selectRow(0)
+        app.processEvents()
+        assert called_load == []
+        assert win._current_bundle.selected_track is t_ne
+        assert win.quality_badge.property("qualityState") == "standard"
+        assert "16-bit FLAC" in win.quality_badge.text()
+        assert "(網易雲)" in win.quality_badge.text()
+        assert win._preview_source == "https://cdn.invalid/ne.flac"
+        assert win.selection_note_label.isVisible() is False
+
+        # Switching back via integrated quality badge dropdown restores green hi_res state and table row 1
+        jx_idx = next(
+            i for i in range(win.quality_badge.option_count())
+            if "(JOOX)" in win.quality_badge.option_text(i)
+        )
+        win.quality_badge.select_option(jx_idx, emit=True)
+        app.processEvents()
+        assert win._current_bundle.selected_track is t_jx
+        assert win.quality_badge.property("qualityState") == "hi_res"
+        assert "(JOOX)" in win.quality_badge.text()
+        assert win.candidate_table.currentRow() == 1
+        assert win._preview_source == "https://cdn.invalid/jx.flac"
+
+        # Single-source bundle disables the integrated dropdown cleanly while preserving source label
+        win.apply_bundle_to_ui(TrackBundle(selected_track=t_jx, probed_counterparts=[t_jx]))
+        assert win.quality_badge.has_dropdown is False
+        assert win.quality_badge.property("hasDropdown") == "false"
+        assert "(JOOX)" in win.quality_badge.text()
+
+        # LyricOffsetSpinBox parses manual +0 / 0.5 / -0.3 / +0.5s inputs and steps by 0.1s cleanly
+        assert win.lyric_offset_spin.textFromValue(0.0) == "+0"
+        assert win.lyric_offset_spin.textFromValue(0.1) == "+0.1"
+        assert win.lyric_offset_spin.textFromValue(-0.3) == "-0.3"
+        assert win.lyric_offset_spin.valueFromText("+0s") == 0.0
+        assert win.lyric_offset_spin.valueFromText("0.5") == 0.5
+        assert win.lyric_offset_spin.valueFromText("-1.2s") == -1.2
+
+        # SearchHistoryPopup: shows on search bar focus/click, caps visible height at 6 rows (scrollable), removes & selects items
+        for idx in range(9):
+            win._record_search_history(f"Query {idx + 1}")
+        assert len(win.settings.search_history) == 9
+        assert win.settings.search_history[0] == "Query 9"
+
+        win._refresh_search_history_popup(win.gd_search_box, filter_text=False)
+        app.processEvents()
+        popup = win.search_history_popup
+        assert popup.isVisible() is True
+        assert popup.list_widget.count() == 9
+        # Viewport caps at MAX_VISIBLE_ROWS (6) so 7+ items scroll cleanly instead of growing unbounded
+        assert popup.list_widget.height() == popup.MAX_VISIBLE_ROWS * popup.ROW_HEIGHT + 8
+
+        # Removing one item updates persistence and keeps popup open with 8 items
+        popup.query_removed.emit("Query 9")
+        app.processEvents()
+        assert "Query 9" not in win.settings.search_history
+        assert popup.isVisible() is True
+        assert popup.list_widget.count() == 8
+
+        # Selecting an item fills search box and hides popup WITHOUT auto-triggering search
+        triggered: list[str] = []
+        monkeypatch.setattr(win, "trigger_search", lambda: triggered.append(win.search_input.text()))
+        popup.query_selected.emit("Query 5")
+        app.processEvents()
+        assert win.search_input.text() == "Query 5"
+        assert triggered == []
+        assert popup.isVisible() is False
+
+        # Candidate / queue table icons use live semantic tokens ("accent") so switching accent recolors immediately
+        assert win.candidate_table.item(0, 0).data(ROLE_ICON_COLOR) == "accent"
+        assert win.candidate_table.item(1, 0).data(ROLE_ICON_COLOR) == "accent"
+        win.apply_theme_settings(theme_mode="dark", theme_preset="oled", accent_color="#F0ABFC")
+        app.processEvents()
+        assert win._two_line_delegate._resolve_token_color("accent", fallback=QColor("#000000")).name().upper() == "#F0ABFC"
+        win.apply_theme_settings(theme_mode="dark", theme_preset="oled", accent_color="#34C759")
+        app.processEvents()
+        assert win._two_line_delegate._resolve_token_color("accent", fallback=QColor("#000000")).name().upper() == "#34C759"
+
+        # Clear all empties history and hides popup
+        win._refresh_search_history_popup(win.gd_search_box, filter_text=False)
+        app.processEvents()
+        assert popup.isVisible() is True
+        popup.clear_all_btn.click()
+        app.processEvents()
+        assert win.settings.search_history == []
+        assert popup.isVisible() is False
+
+        # Dark theme popups (combo, menu, search history) use accent border for crisp visual separation
+        oled_pink_qss = build_app_qss(is_dark=True, preset="oled", accent_hex="#F0ABFC")
+        assert oled_pink_qss.count("border: 1px solid #F0ABFC;") >= 4
+
+        # Wheel events on combos, unfocused spinboxes, and preview progress slider do not accidentally mutate state
+        def _send_wheel(widget) -> None:
+            ev = QWheelEvent(
+                QPointF(4, 4),
+                QPointF(4, 4),
+                QPoint(0, 0),
+                QPoint(0, -120),
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+                Qt.ScrollPhase.NoScrollPhase,
+                False,
+            )
+            QApplication.sendEvent(widget, ev)
+
+        style_before = win.lyric_style_combo.currentIndex()
+        src_before = win.source_combo.currentIndex()
+        _send_wheel(win.lyric_style_combo)
+        _send_wheel(win.source_combo)
+        assert win.lyric_style_combo.currentIndex() == style_before
+        assert win.source_combo.currentIndex() == src_before
+
+        win.lyric_offset_spin.clearFocus()
+        win.lyric_offset_spin.setEnabled(True)
+        off_before = win.lyric_offset_spin.value()
+        _send_wheel(win.lyric_offset_spin)
+        assert win.lyric_offset_spin.value() == off_before
+
+        win.preview_slider.setEnabled(True)
+        win.preview_slider.setValue(400)
+        _send_wheel(win.preview_slider)
+        assert win.preview_slider.value() == 400
+
+        # StyledMenu uses translucent frameless flags so rounded borders never clip corners
+        assert menu.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground) is True
+
+        # SettingsDialog About category exposes cache cleanup button, searchability & wheel-safe controls
+        dlg = SettingsDialog(win.settings, parent=win)
+        dlg_theme_before = dlg.theme_combo.currentIndex()
+        _send_wheel(dlg.theme_combo)
+        assert dlg.theme_combo.currentIndex() == dlg_theme_before
+        dlg.interval_spin.clearFocus()
+        dlg_iv_before = dlg.interval_spin.value()
+        _send_wheel(dlg.interval_spin)
+        assert dlg.interval_spin.value() == dlg_iv_before
+        dlg.search_settings_edit.setText("清理快取")
+        app.processEvents()
+        assert dlg.page_stack.currentIndex() == 5
+        assert dlg.clear_cache_btn.text() == "清理快取"
+        dlg.close()
+    finally:
+        win._quit_completely()
+        app.processEvents()
+
+    # clear_app_caches removes only targeted temp subdirs without touching unrelated files
+    icons_dir = tmp_path / "music_toolbox_ui_icons"
+    upd_dir = tmp_path / "music_toolbox_updates"
+    keep_file = tmp_path / "keep.txt"
+    icons_dir.mkdir()
+    upd_dir.mkdir()
+    (icons_dir / "a.png").write_bytes(b"12345")
+    (upd_dir / "old.zip").write_bytes(b"0" * 100)
+    keep_file.write_text("safe", encoding="utf-8")
+
+    removed, freed = clear_app_caches(temp_root=tmp_path, include_lddc=False)
+    assert removed == 2
+    assert freed == 105
+    assert list(icons_dir.iterdir()) == []
+    assert list(upd_dir.iterdir()) == []
+    assert keep_file.read_text(encoding="utf-8") == "safe"
+

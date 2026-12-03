@@ -6,7 +6,7 @@ import os
 from dataclasses import replace
 from typing import Any
 
-from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QStringListModel, QTimer, QVariantAnimation, Qt
+from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QTimer, QVariantAnimation, Qt
 from PySide6.QtGui import QColor, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QColorDialog,
     QComboBox,
-    QCompleter,
     QLineEdit,
     QMenu,
     QPlainTextEdit,
@@ -24,7 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..config import get_resource_path, save_settings
+from ..config import SEARCH_HISTORY_LIMIT, get_resource_path, save_settings
 from ..lyrics_service import parse_line_timestamp_sec
 from ..updater import APP_VERSION
 from .icons import make_icon, make_pixmap
@@ -42,7 +41,14 @@ from .theme import (
     theme_id_from_settings,
     theme_label_for_settings,
 )
-from .widgets import CommandPaletteDialog, PaletteCommand, make_color_dot_icon
+from .widgets import (
+    CommandPaletteDialog,
+    FluxSearchBox,
+    PaletteCommand,
+    SearchHistoryPopup,
+    StyledMenu,
+    make_color_dot_icon,
+)
 from .win_chrome import apply_windows_titlebar_theme, bring_window_to_front
 
 
@@ -226,7 +232,7 @@ class _ChromeMixin:
 
     def _build_app_menu(self) -> QMenu:
         """Build top-left compact app menu tailored for Music Tool Box."""
-        menu = QMenu(self)
+        menu = StyledMenu(self)
         menu.setMinimumWidth(196)
         text_col = self._palette.text
         self._app_menu_icon_names = [
@@ -271,7 +277,7 @@ class _ChromeMixin:
 
     def _build_tray_menu(self) -> QMenu:
         """Build concise tray menu ordered consistently with in-app navigation."""
-        menu = QMenu(self)
+        menu = StyledMenu(self)
         act_main = menu.addAction("主視窗")
         menu.addSeparator()
         act_search = menu.addAction("線上搜尋")
@@ -409,31 +415,141 @@ class _ChromeMixin:
             border_hex=self._palette.hairline,
         )
 
-    def _setup_search_completer(self) -> None:
-        self._search_history_model = QStringListModel(list(self.settings.search_history), self)
-        completer = QCompleter(self._search_history_model, self)
-        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
-        completer.setFilterMode(Qt.MatchFlag.MatchContains)
-        completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
-        self.search_input.setCompleter(completer)
-        self._search_completer = completer
+    def _setup_search_history_popup(self) -> None:
+        self.search_history_popup = SearchHistoryPopup(self)
+        self.search_history_popup.query_selected.connect(self._on_search_history_selected)
+        self.search_history_popup.query_removed.connect(self._remove_search_history_item)
+        self.search_history_popup.clear_all_requested.connect(self._clear_search_history)
+        self._history_search_boxes = (self.gd_search_box, self.local_search_box)
+        for box in self._history_search_boxes:
+            box.edit.installEventFilter(self)
+            box.edit.textEdited.connect(lambda _txt, b=box: self._refresh_search_history_popup(b, filter_text=True))
+            box.edit.textChanged.connect(lambda txt, b=box: self._on_history_edit_text_changed(b, txt))
+
+    def _on_history_edit_text_changed(self, box: FluxSearchBox, text: str) -> None:
+        if self._suppress_history_popup or not box.edit.hasFocus():
+            return
+        if not text:
+            self._refresh_search_history_popup(box, filter_text=False)
+
+    def _filtered_search_history(self, query: str) -> list[str]:
+        needle = (query or "").strip().casefold()
+        if not needle:
+            return list(self.settings.search_history)
+        return [item for item in self.settings.search_history if needle in item.casefold()]
+
+    def _refresh_search_history_popup(self, box: FluxSearchBox, *, filter_text: bool = False) -> None:
+        if self._suppress_history_popup or not box.isVisible():
+            self._hide_search_history_popup()
+            return
+        items = self._filtered_search_history(box.edit.text()) if filter_text else list(self.settings.search_history)
+        self.search_history_popup.show_for(box, items)
+
+    def _hide_search_history_popup(self) -> None:
+        popup = getattr(self, "search_history_popup", None)
+        if popup is not None and popup.isVisible():
+            popup.hide()
+
+    def _on_search_history_selected(self, query: str) -> None:
+        anchor = self.search_history_popup.anchor_widget
+        target_edit = self.local_search_input if anchor is self.local_search_box else self.search_input
+        self._suppress_history_popup = True
+        try:
+            target_edit.setText(query)
+            target_edit.setFocus()
+            target_edit.setCursorPosition(len(query))
+        finally:
+            self._suppress_history_popup = False
+        self._hide_search_history_popup()
 
     def _record_search_history(self, query: str) -> None:
         cleaned = (query or "").strip()
         if not cleaned:
             return
         hist = [cleaned] + [item for item in self.settings.search_history if item != cleaned]
-        hist = hist[:10]
+        hist = hist[:SEARCH_HISTORY_LIMIT]
         if hist != self.settings.search_history:
             self._save_persisted_settings(search_history=hist)
-            self._search_history_model.setStringList(hist)
+
+    def _remove_search_history_item(self, query: str) -> None:
+        hist = [item for item in self.settings.search_history if item != query]
+        if hist != self.settings.search_history:
+            self._save_persisted_settings(search_history=hist)
+        anchor = self.search_history_popup.anchor_widget
+        if self.search_history_popup.isVisible() and isinstance(anchor, FluxSearchBox):
+            filter_active = bool(anchor.edit.text().strip()) and anchor.edit.isModified()
+            self._refresh_search_history_popup(anchor, filter_text=filter_active)
+
+    def _clear_search_history(self) -> None:
+        if self.settings.search_history:
+            self._save_persisted_settings(search_history=[])
+        self._hide_search_history_popup()
+
+    def _history_box_for_edit(self, obj: Any) -> FluxSearchBox | None:
+        for box in getattr(self, "_history_search_boxes", ()):
+            if obj is box.edit:
+                return box
+        return None
 
     def eventFilter(self, obj: Any, event: Any) -> bool:
         etype = event.type()
+        if obj is self and etype in (
+            QEvent.Type.Move,
+            QEvent.Type.Resize,
+            QEvent.Type.WindowDeactivate,
+            QEvent.Type.Hide,
+        ):
+            self._hide_search_history_popup()
+        elif obj is self and etype == QEvent.Type.MouseButtonPress and self.search_history_popup.isVisible():
+            gpos = event.globalPosition().toPoint()
+            anchor = self.search_history_popup.anchor_widget
+            in_anchor = anchor is not None and anchor.rect().contains(anchor.mapFromGlobal(gpos))
+            in_popup = self.search_history_popup.rect().contains(self.search_history_popup.mapFromGlobal(gpos))
+            if not in_anchor and not in_popup:
+                self._hide_search_history_popup()
+
+        history_box = self._history_box_for_edit(obj)
+        if history_box is not None:
+            if etype == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                self._refresh_search_history_popup(history_box, filter_text=False)
+            elif etype == QEvent.Type.FocusIn:
+                self._refresh_search_history_popup(history_box, filter_text=False)
+            elif etype == QEvent.Type.FocusOut:
+                self._hide_search_history_popup()
+            elif etype == QEvent.Type.KeyPress:
+                key = event.key()
+                if key == Qt.Key.Key_Down:
+                    if not self.search_history_popup.isVisible():
+                        self._refresh_search_history_popup(history_box, filter_text=False)
+                    if self.search_history_popup.isVisible():
+                        self.search_history_popup.move_selection(1)
+                        return True
+                elif key == Qt.Key.Key_Up and self.search_history_popup.isVisible():
+                    self.search_history_popup.move_selection(-1)
+                    return True
+                elif key == Qt.Key.Key_Escape and self.search_history_popup.isVisible():
+                    self._hide_search_history_popup()
+                    return True
+                elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                    if self.search_history_popup.isVisible():
+                        picked = self.search_history_popup.current_query()
+                        self._hide_search_history_popup()
+                        if picked:
+                            self._on_search_history_selected(picked)
+                            return True
+                elif key == Qt.Key.Key_Delete and self.search_history_popup.isVisible():
+                    picked = self.search_history_popup.current_query()
+                    if picked:
+                        self._remove_search_history_item(picked)
+                        return True
         if obj is self.cover_label and etype == QEvent.Type.MouseButtonRelease:
             if event.button() == Qt.MouseButton.LeftButton and self._current_cover is not None:
                 self._open_cover_lightbox()
                 return True
+
+        if obj is self.preview_slider and etype == QEvent.Type.Wheel:
+            event.ignore()
+            return True
 
         if obj is self.preview_volume_slider and etype == QEvent.Type.Wheel:
             delta_steps = 1 if event.angleDelta().y() > 0 else -1
@@ -493,6 +609,7 @@ class _ChromeMixin:
 
     def open_command_palette(self) -> None:
         """Open `Ctrl+K` quick command launcher."""
+        self._hide_search_history_popup()
         commands = [
             PaletteCommand("切換至：線上搜尋下載", "搜尋雙音源並下載最高無損音質", "Ctrl+1", lambda: self.set_mode("gd")),
             PaletteCommand("切換至：本地音檔補全", "為現有音檔補齊封面、標籤與歌詞", "Ctrl+2", lambda: self.set_mode("local")),
@@ -561,7 +678,7 @@ class _ChromeMixin:
         self.apply_theme_settings(theme_mode=nxt, theme_preset="default")
 
     def _show_preset_preview_menu(self) -> None:
-        menu = QMenu(self)
+        menu = StyledMenu(self)
         active_tid = theme_id_from_settings(self.settings.theme_mode, self.settings.theme_preset)
         theme_actions: dict[Any, tuple[str, str]] = {}
         for tid, label, mode, preset in UNIFIED_THEME_OPTIONS:
@@ -676,7 +793,15 @@ class _ChromeMixin:
                 border_hex=pal.hairline,
             )
 
-        self._two_line_delegate.set_palette_colors(is_dark=self._is_dark, muted_hex=pal.muted, font_px=font_px)
+        self._two_line_delegate.set_palette_colors(
+            is_dark=self._is_dark,
+            muted_hex=pal.muted,
+            font_px=font_px,
+            accent_hex=pal.accent,
+            success_hex=pal.success,
+            warning_hex=pal.warning,
+            error_hex=pal.error,
+        )
         self._progress_delegate.set_theme_colors(
             accent_hex=pal.accent,
             is_dark=self._is_dark,
@@ -696,11 +821,24 @@ class _ChromeMixin:
 
         self._refresh_icons(pal)
         self._refresh_status_pills()
+        self._retheme_table_foregrounds(pal)
         self.viewport_repaint_tables()
         if self._last_highlighted_line is not None:
             line = self._last_highlighted_line
             self._last_highlighted_line = None
             self._highlight_lyric_line(line)
+
+    def _retheme_table_foregrounds(self, pal: ThemePalette) -> None:
+        muted = QColor(pal.muted)
+        for row, track in enumerate(self._candidates):
+            if row >= self.candidate_table.rowCount():
+                break
+            if track.is_variant_penalized:
+                for col in (1, 2):
+                    cell = self.candidate_table.item(row, col)
+                    if cell is not None:
+                        cell.setForeground(muted)
+        self._retheme_batch_status_colors()
 
     def viewport_repaint_tables(self) -> None:
         for tbl in (self.candidate_table, self.batch_table, self.queue_table):
@@ -742,14 +880,18 @@ class _ChromeMixin:
 
         for box in (self.gd_search_box, self.local_search_box, self.batch_search_box, self.queue_search_box):
             box.set_icon_color(pal.muted)
+        self.search_history_popup.set_icon_color(pal.muted)
         for wrap in (self.cand_table_wrap, self.batch_table_wrap, self.queue_table_wrap):
             wrap.set_icon_color(pal.muted)
 
         state = self.audio_player.state
-        self.preview_play_btn.setIcon(make_icon("pause" if state == "playing" else "play", pal.text, size=12))
-        self.preview_stop_btn.setIcon(make_icon("stop", pal.muted, size=12))
+        self.preview_play_btn.setIcon(make_icon("pause" if state == "playing" else "play", pal.text, size=14))
+        self.preview_stop_btn.setIcon(
+            make_icon("stop", pal.text if state != "stopped" else pal.text_tertiary, size=14)
+        )
         self._update_volume_icon()
-        self.copy_url_btn.setIcon(make_icon("copy", pal.muted, size=12))
+        self._update_more_tags_icon()
+        self.copy_url_btn.setIcon(make_icon("copy", pal.muted, size=14))
         self.status_update_pill.setIcon(make_icon("arrow_up_circle", pal.accent, size=14))
 
         self.open_output_btn.setIcon(make_icon("folder_open", pal.muted, size=16))

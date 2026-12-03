@@ -9,10 +9,8 @@ from typing import Any, Callable
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QButtonGroup,
-    QComboBox,
     QDialog,
     QDialogButtonBox,
-    QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -25,20 +23,22 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..config import get_resource_path
+from ..config import clear_app_caches, get_resource_path
+from ..formatting import format_bytes
 from ..models import AppSettings, CloseBehavior, FileConflictPolicy, LyricsStyle
 from ..pipeline import FILENAME_TEMPLATE_PRESETS, format_output_relative_path
 from ..updater import APP_VERSION, DEFAULT_GITHUB_REPO
 from .icons import load_rounded_icon_pixmap, make_icon
 from .theme import (
     UNIFIED_THEME_OPTIONS,
+    _qss_icon_url,
     resolve_effective_accent,
     resolve_is_dark,
     resolve_theme_palette,
     settings_from_theme_id,
     theme_id_from_settings,
 )
-from .widgets import AccentSwatchRow, ToggleSwitch
+from .widgets import AccentSwatchRow, SafeComboBox, SafeDoubleSpinBox, ToggleSwitch
 from .win_chrome import apply_windows_titlebar_theme
 
 
@@ -183,7 +183,7 @@ class SettingsDialog(QDialog):
         self.local_overwrite_cb.setChecked(settings.local_overwrite_in_place)
         self._switches.append(self.local_overwrite_cb)
 
-        self.conflict_policy_combo = QComboBox()
+        self.conflict_policy_combo = SafeComboBox()
         self.conflict_policy_combo.setMinimumWidth(220)
         self.conflict_policy_combo.setAccessibleName("同名檔案處理方式")
         for pol in FileConflictPolicy:
@@ -192,7 +192,7 @@ class SettingsDialog(QDialog):
         if pol_idx >= 0:
             self.conflict_policy_combo.setCurrentIndex(pol_idx)
 
-        self.close_behavior_combo = QComboBox()
+        self.close_behavior_combo = SafeComboBox()
         self.close_behavior_combo.setMinimumWidth(220)
         self.close_behavior_combo.setAccessibleName("關閉視窗行為")
         for cb in CloseBehavior:
@@ -219,7 +219,7 @@ class SettingsDialog(QDialog):
         tmpl_col = QVBoxLayout(tmpl_wrap)
         tmpl_col.setContentsMargins(0, 0, 0, 0)
         tmpl_col.setSpacing(4)
-        self.filename_template_combo = QComboBox()
+        self.filename_template_combo = SafeComboBox()
         self.filename_template_combo.setEditable(True)
         self.filename_template_combo.setMinimumWidth(260)
         self.filename_template_combo.setAccessibleName("輸出檔名範本")
@@ -238,7 +238,7 @@ class SettingsDialog(QDialog):
         self.strict_24bit_cb.setChecked(settings.strict_24bit_only)
         self._switches.append(self.strict_24bit_cb)
 
-        self.interval_spin = QDoubleSpinBox()
+        self.interval_spin = SafeDoubleSpinBox()
         self.interval_spin.setMinimumWidth(120)
         self.interval_spin.setAccessibleName("GD API 最小請求間隔")
         self.interval_spin.setRange(0.5, 5.0)
@@ -247,7 +247,7 @@ class SettingsDialog(QDialog):
         self.interval_spin.setSuffix(" 秒")
         self.interval_spin.setValue(settings.gd_min_interval_sec)
 
-        self.lyrics_style_combo = QComboBox()
+        self.lyrics_style_combo = SafeComboBox()
         self.lyrics_style_combo.setAccessibleName("歌詞格式與相容度")
         self.lyrics_style_combo.setMinimumWidth(290)
         self.lyrics_style_combo.view().setTextElideMode(Qt.TextElideMode.ElideNone)
@@ -258,7 +258,7 @@ class SettingsDialog(QDialog):
             self.lyrics_style_combo.setCurrentIndex(idx)
         self.lyrics_style_combo.currentIndexChanged.connect(self._sync_ms_digits_enabled)
 
-        self.ms_digits_combo = QComboBox()
+        self.ms_digits_combo = SafeComboBox()
         self.ms_digits_combo.setMinimumWidth(220)
         self.ms_digits_combo.setAccessibleName("歌詞毫秒位數")
         self.ms_digits_combo.addItem("3 位數 (mm:ss.xxx)", 3)
@@ -278,7 +278,7 @@ class SettingsDialog(QDialog):
         self.export_sidecar_lrc_cb.setChecked(settings.export_sidecar_lrc)
         self._switches.append(self.export_sidecar_lrc_cb)
 
-        self.theme_combo = QComboBox()
+        self.theme_combo = SafeComboBox()
         self.theme_combo.setMinimumWidth(220)
         self.theme_combo.setAccessibleName("外觀主題")
         for tid, label, _m, _p in UNIFIED_THEME_OPTIONS:
@@ -299,7 +299,7 @@ class SettingsDialog(QDialog):
         self.adaptive_accent_cb.setChecked(settings.adaptive_accent)
         self._switches.append(self.adaptive_accent_cb)
 
-        self.font_size_combo = QComboBox()
+        self.font_size_combo = SafeComboBox()
         self.font_size_combo.setMinimumWidth(220)
         self.font_size_combo.setAccessibleName("介面字級")
         self.font_size_combo.addItem("標準（12px）", 12)
@@ -491,10 +491,31 @@ class SettingsDialog(QDialog):
         )
         p5_r2 = _build_setting_row("檢查最新版本", p5_r2_ctrl)
         p5_r3 = _build_setting_row("啟動時自動檢查更新", self.check_update_startup_cb)
+        self.cache_status_label = QLabel("")
+        self.cache_status_label.setObjectName("MutedLabel")
+        self.cache_status_label.setVisible(False)
+
+        self.clear_cache_btn = QPushButton("清理快取")
+        self.clear_cache_btn.setAccessibleName("清理暫存與歌詞快取")
+        self.clear_cache_btn.clicked.connect(self._handle_clear_cache)
+
+        p5_cache_ctrl = QWidget()
+        p5_cache_ctrl.setObjectName("TransparentWrap")
+        p5_cache_hbox = QHBoxLayout(p5_cache_ctrl)
+        p5_cache_hbox.setContentsMargins(0, 0, 0, 0)
+        p5_cache_hbox.setSpacing(8)
+        p5_cache_hbox.addWidget(self.cache_status_label)
+        p5_cache_hbox.addWidget(self.clear_cache_btn)
+
         p5_r4 = _build_setting_row(
             "GitHub 更新來源",
             self.github_repo_edit,
             description="留空使用官方預設儲存庫",
+        )
+        p5_r_cache = _build_setting_row(
+            "清理暫存與快取",
+            p5_cache_ctrl,
+            description="清除暫存圖示與歌詞快取，不影響設定、佇列與已輸出音檔",
             is_last=True,
         )
         p5_r5 = _build_setting_row(
@@ -516,6 +537,7 @@ class SettingsDialog(QDialog):
                         (p5_r2, "更新 update 檢查 下載 版本"),
                         (p5_r3, "自動 檢查 更新 啟動"),
                         (p5_r4, "GitHub repo 儲存庫 更新"),
+                        (p5_r_cache, "清理快取 清理暫存 清理 快取 暫存 cache 移除 空間"),
                     ],
                 ),
                 (
@@ -612,6 +634,16 @@ class SettingsDialog(QDialog):
             self._check_updates_cb(repo)
             _on_done("")
 
+    def _handle_clear_cache(self) -> None:
+        removed, freed = clear_app_caches(include_lddc=True)
+        _qss_icon_url.cache_clear()
+        if removed > 0 or freed > 0:
+            msg = f"已清理 {removed} 項（釋放 {format_bytes(freed)}）" if freed > 0 else f"已清理 {removed} 項"
+        else:
+            msg = "目前無待清理快取"
+        self.cache_status_label.setText(msg)
+        self.cache_status_label.setVisible(True)
+
     def _on_accent_swatch_changed(self, hex_color: str) -> None:
         if hex_color and self.adaptive_accent_cb.isChecked():
             blocked = self.adaptive_accent_cb.blockSignals(True)
@@ -650,8 +682,7 @@ class SettingsDialog(QDialog):
         )
         for sw in self._switches:
             sw.set_theme_colors(accent_hex=pal.accent, is_dark=pal.is_dark)
-        for btn, icon_name in zip(self.nav_buttons, self._nav_icon_names):
-            btn.setIcon(make_icon(icon_name, pal.text, size=16))
+        self._refresh_nav_icons()
         self._base_settings = replace(
             self._base_settings,
             theme_mode=mode,
@@ -710,10 +741,16 @@ class SettingsDialog(QDialog):
         scroll.setWidget(container)
         self.page_stack.addWidget(scroll)
 
+    def _refresh_nav_icons(self) -> None:
+        for btn, icon_name in zip(self.nav_buttons, self._nav_icon_names):
+            col = self._pal.accent if btn.isChecked() else self._pal.muted
+            btn.setIcon(make_icon(icon_name, col, size=16))
+
     def select_category(self, index: int) -> None:
         if 0 <= index < len(self.nav_buttons):
             self.nav_buttons[index].setChecked(True)
             self.page_stack.setCurrentIndex(index)
+            self._refresh_nav_icons()
 
     def _filter_settings(self, query: str) -> None:
         q = query.strip().lower()

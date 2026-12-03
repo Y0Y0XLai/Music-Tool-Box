@@ -585,7 +585,7 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     dlg.show()
     app.processEvents()
     assert win.gd_search_box.height() == win.source_combo.height() == win.search_btn.height() == win.view_toggle_btn.height() == 32
-    assert win.lyric_combo.height() == win.offset_segment_group.height() == 28
+    assert win.lyric_combo.height() == win.lyric_offset_spin.height() == 28
     assert win.lyric_style_combo.height() == win.refetch_lyrics_btn.height() == win.save_lyrics_btn.height() == 28
     assert win.queue_add_btn.height() == win.export_btn.height() == 32
     dlg_box = dlg.findChild(QDialogButtonBox)
@@ -715,13 +715,13 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     app.processEvents()
     assert [b.geometry() for b in win.cand_filter_bar._buttons.values()] == pill_geoms_before
 
-    off_w_before = win.offset_reset_btn.width()
+    off_w_before = win.lyric_offset_spin.width()
     lyr_combo_w_before = win.lyric_combo.width()
-    win.offset_m100_btn.click()
+    win.lyric_offset_spin.stepDown()
     app.processEvents()
-    assert win.offset_reset_btn.width() == off_w_before
+    assert win.lyric_offset_spin.width() == off_w_before
     assert win.lyric_combo.width() == lyr_combo_w_before
-    win.offset_reset_btn.click()
+    win.lyric_offset_spin.setValue(0.0)
     app.processEvents()
 
     # Concise FluxDown-style system tray context menu matching exact in-app sidebar order

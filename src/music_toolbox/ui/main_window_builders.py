@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -35,7 +35,10 @@ from .widgets import (
     ClipDrawerFrame,
     FilterPillBar,
     FluxSearchBox,
+    LyricOffsetSpinBox,
     NavSidebarButton,
+    QualityBadgeButton,
+    SafeComboBox,
     TableWithEmptyState,
     TaskProgressDelegate,
     TwoLineItemDelegate,
@@ -199,7 +202,7 @@ class _WindowBuilderMixin:
         self.search_input.returnPressed.connect(self.trigger_search)
         self.gd_search_box.icon_btn.clicked.connect(self.trigger_search)
 
-        self.source_combo = QComboBox()
+        self.source_combo = SafeComboBox()
         self.source_combo.setAccessibleName("選擇 GD 搜尋音源")
         self.source_combo.addItem("雙源擇優", "auto")
         self.source_combo.addItem("僅 JOOX", "joox")
@@ -541,11 +544,9 @@ class _WindowBuilderMixin:
 
         fields_col = QVBoxLayout()
         fields_col.setSpacing(8)
-        self.quality_badge = QLabel("未選取歌曲")
-        self.quality_badge.setObjectName("QualityBadge")
-        self.quality_badge.setProperty("qualityState", "neutral")
-        self.quality_badge.setWordWrap(False)
-        self.quality_badge.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.quality_badge = QualityBadgeButton("未選取歌曲")
+        self.quality_badge.setAccessibleName("音質資訊與音源切換")
+        self.quality_badge.option_selected.connect(self._on_audio_source_changed)
 
         self.selection_note_label = QLabel("")
         self.selection_note_label.setObjectName("MutedLabel")
@@ -553,7 +554,10 @@ class _WindowBuilderMixin:
         self.selection_note_label.setVisible(False)
 
         form = QFormLayout()
-        form.setSpacing(8)
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setHorizontalSpacing(8)
+        form.setVerticalSpacing(8)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.title_edit = QLineEdit()
         self.title_edit.setAccessibleName("歌名")
         self.artist_edit = QLineEdit()
@@ -566,9 +570,10 @@ class _WindowBuilderMixin:
         form.addRow("歌手", self.artist_edit)
         form.addRow("專輯", self.album_edit)
 
-        self.more_tags_btn = QPushButton("進階標籤 ▸")
+        self.more_tags_btn = QPushButton("進階標籤")
         self.more_tags_btn.setObjectName("MoreTagsToggle")
         self.more_tags_btn.setCheckable(True)
+        self.more_tags_btn.setIconSize(QSize(12, 12))
         self.more_tags_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.more_tags_btn.setAccessibleName("展開或收合進階標籤欄位")
         self.more_tags_btn.clicked.connect(self._toggle_more_tags)
@@ -578,7 +583,9 @@ class _WindowBuilderMixin:
         self.more_tags_widget.setVisible(False)
         adv_form = QFormLayout(self.more_tags_widget)
         adv_form.setContentsMargins(0, 0, 0, 0)
-        adv_form.setSpacing(8)
+        adv_form.setHorizontalSpacing(8)
+        adv_form.setVerticalSpacing(8)
+        adv_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.track_num_edit = QLineEdit()
         self.track_num_edit.setPlaceholderText("選填")
         self.track_num_edit.setAccessibleName("曲目編號")
@@ -613,14 +620,15 @@ class _WindowBuilderMixin:
 
         self.preview_bar = QFrame()
         self.preview_bar.setObjectName("PreviewBar")
-        self.preview_bar.setFixedHeight(40)
+        self.preview_bar.setFixedHeight(44)
         preview_row = QHBoxLayout(self.preview_bar)
-        preview_row.setContentsMargins(8, 4, 8, 4)
-        preview_row.setSpacing(8)
+        preview_row.setContentsMargins(6, 6, 6, 6)
+        preview_row.setSpacing(4)
 
         self.preview_play_btn = QPushButton("試聽")
         self.preview_play_btn.setObjectName("InlineBtn")
-        self.preview_play_btn.setFixedWidth(68)
+        self.preview_play_btn.setFixedWidth(66)
+        self.preview_play_btn.setIconSize(QSize(14, 14))
         self.preview_play_btn.setAccessibleName("試聽或暫停")
         self.preview_play_btn.setEnabled(False)
         self.preview_play_btn.clicked.connect(self._toggle_preview_play)
@@ -629,7 +637,8 @@ class _WindowBuilderMixin:
         self.preview_stop_btn.setObjectName("IconToolBtn")
         self.preview_stop_btn.setProperty("iconOnly", "true")
         self.preview_stop_btn.setProperty("compact", "true")
-        self.preview_stop_btn.setFixedSize(28, 28)
+        self.preview_stop_btn.setFixedSize(26, 26)
+        self.preview_stop_btn.setIconSize(QSize(14, 14))
         self.preview_stop_btn.setAccessibleName("停止試聽")
         self.preview_stop_btn.setToolTip("停止試聽")
         self.preview_stop_btn.setEnabled(False)
@@ -637,6 +646,7 @@ class _WindowBuilderMixin:
 
         self.preview_slider = QSlider(Qt.Orientation.Horizontal)
         self.preview_slider.setAccessibleName("試聽進度")
+        self.preview_slider.setMinimumWidth(44)
         self.preview_slider.setRange(0, 1000)
         self.preview_slider.setEnabled(False)
         self.preview_slider.sliderPressed.connect(self._on_preview_slider_pressed)
@@ -645,14 +655,15 @@ class _WindowBuilderMixin:
 
         self.preview_time_label = QLabel("00:00 / 00:00")
         self.preview_time_label.setObjectName("MutedLabel")
-        self.preview_time_label.setFixedWidth(84)
+        self.preview_time_label.setFixedWidth(78)
         self.preview_time_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         self.preview_mute_btn = QPushButton()
         self.preview_mute_btn.setObjectName("IconToolBtn")
         self.preview_mute_btn.setProperty("iconOnly", "true")
         self.preview_mute_btn.setProperty("compact", "true")
-        self.preview_mute_btn.setFixedSize(28, 28)
+        self.preview_mute_btn.setFixedSize(26, 26)
+        self.preview_mute_btn.setIconSize(QSize(16, 16))
         self.preview_mute_btn.setAccessibleName("靜音或取消靜音")
         self.preview_mute_btn.setToolTip("靜音 / 取消靜音")
         self.preview_mute_btn.clicked.connect(self._toggle_preview_mute)
@@ -661,11 +672,13 @@ class _WindowBuilderMixin:
         self.preview_volume_slider.setAccessibleName("試聽音量")
         self.preview_volume_slider.setRange(0, 100)
         self.preview_volume_slider.setValue(80)
-        self.preview_volume_slider.setFixedWidth(56)
+        self.preview_volume_slider.setFixedWidth(44)
         self.preview_volume_slider.valueChanged.connect(self._on_volume_slider_changed)
 
         self.copy_url_btn = QPushButton("複製連結")
         self.copy_url_btn.setObjectName("InlineBtn")
+        self.copy_url_btn.setFixedWidth(84)
+        self.copy_url_btn.setIconSize(QSize(14, 14))
         self.copy_url_btn.setAccessibleName("複製試聽連結")
         self.copy_url_btn.setVisible(False)
         self.copy_url_btn.setEnabled(False)
@@ -689,7 +702,7 @@ class _WindowBuilderMixin:
         self.lyric_type_badge.setObjectName("LyricBadge")
         self.lyric_type_badge.setProperty("lyricState", "neutral")
 
-        self.lyric_style_combo = QComboBox()
+        self.lyric_style_combo = SafeComboBox()
         self.lyric_style_combo.setObjectName("CompactCombo")
         self.lyric_style_combo.setAccessibleName("切換歌詞輸出格式")
         self.lyric_style_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
@@ -721,7 +734,7 @@ class _WindowBuilderMixin:
 
         lyric_row2 = QHBoxLayout()
         lyric_row2.setSpacing(8)
-        self.lyric_combo = QComboBox()
+        self.lyric_combo = SafeComboBox()
         self.lyric_combo.setObjectName("CompactCombo")
         self.lyric_combo.setAccessibleName("切換歌詞候選來源")
         self.lyric_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -729,37 +742,11 @@ class _WindowBuilderMixin:
         self.lyric_combo.view().setTextElideMode(Qt.TextElideMode.ElideNone)
         self.lyric_combo.currentIndexChanged.connect(self._on_lyric_candidate_changed)
 
-        self.offset_m500_btn = QPushButton("-0.5s")
-        self.offset_m100_btn = QPushButton("-0.1s")
-        self.offset_reset_btn = QPushButton("0.0s")
-        self.offset_p100_btn = QPushButton("+0.1s")
-        self.offset_p500_btn = QPushButton("+0.5s")
-
-        offset_specs = (
-            (self.offset_m500_btn, -500, False, "歌詞整體提前 0.5 秒"),
-            (self.offset_m100_btn, -100, False, "歌詞整體提前 0.1 秒"),
-            (self.offset_reset_btn, 0, True, "重設歌詞時間偏移為 0"),
-            (self.offset_p100_btn, 100, False, "歌詞整體延後 0.1 秒"),
-            (self.offset_p500_btn, 500, False, "歌詞整體延後 0.5 秒"),
-        )
-        self._offset_widgets = tuple(btn for btn, _, _, _ in offset_specs)
-        self.offset_segment_group = QFrame()
-        self.offset_segment_group.setObjectName("SegmentedGroup")
-        self.offset_segment_group.setFixedHeight(28)
-        seg_row = QHBoxLayout(self.offset_segment_group)
-        seg_row.setContentsMargins(2, 2, 2, 2)
-        seg_row.setSpacing(0)
+        self.lyric_offset_spin = LyricOffsetSpinBox()
+        self.lyric_offset_spin.valueChanged.connect(self._on_lyric_offset_changed)
 
         lyric_row2.addWidget(self.lyric_combo, 1)
-        for btn, delta, is_reset, tip in offset_specs:
-            btn.setObjectName("SegmentBtn")
-            btn.setFixedHeight(22)
-            if is_reset:
-                btn.setFixedWidth(48)
-            btn.setToolTip(tip)
-            btn.clicked.connect(lambda _c=False, d=delta, r=is_reset: self._shift_active_lyrics(d, reset=r))
-            seg_row.addWidget(btn)
-        lyric_row2.addWidget(self.offset_segment_group)
+        lyric_row2.addWidget(self.lyric_offset_spin, 0)
         right_layout.addLayout(lyric_row2)
 
         self.lyrics_edit = QPlainTextEdit()

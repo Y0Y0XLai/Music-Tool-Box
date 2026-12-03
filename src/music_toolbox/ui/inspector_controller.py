@@ -16,7 +16,7 @@ from ..lyrics_service import (
     shift_lddc_lyrics,
     shift_lrc_timestamps,
 )
-from ..models import CoverArt, LyricResult, LyricsStyle, TrackBundle
+from ..models import CoverArt, GDTrack, LyricResult, LyricsStyle, TrackBundle
 from ..tagger import load_cover_from_file, sanitize_filename
 from .dialogs import CoverLightboxDialog
 from .icons import make_icon
@@ -41,13 +41,24 @@ class _InspectorMixin:
 
         if apply_cover:
             self._set_cover(bundle.cover)
+        self._populate_audio_source_switcher(bundle)
         self._refresh_quality_badge(bundle)
         note = bundle.selection_note.strip()
-        show_note = bool(note) and (
-            (bundle.local_quality is None and bundle.selected_track.quality is None)
-            or any(k in note for k in ("失敗", "警告", "錯誤", "未能", "找不到"))
-        )
-        self.selection_note_label.setText(note if show_note else "")
+        is_auto_switched = "已自動改選" in note
+        if is_auto_switched:
+            display_note = (
+                f"已自動擇優為 {t.source_label}，點擊上方音質列可切回原音源"
+                if self.quality_badge.has_dropdown
+                else note
+            )
+            show_note = True
+        else:
+            display_note = note
+            show_note = bool(note) and (
+                (bundle.local_quality is None and bundle.selected_track.quality is None)
+                or any(k in note for k in ("失敗", "警告", "錯誤", "未能", "找不到"))
+            )
+        self.selection_note_label.setText(display_note if show_note else "")
         self.selection_note_label.setVisible(show_note)
 
         self._populate_lyric_candidates(bundle.lyric_candidates, bundle.lyrics)
@@ -58,11 +69,71 @@ class _InspectorMixin:
         else:
             dur = bundle.selected_track.quality.duration_sec if bundle.selected_track.quality else None
             self._update_preview_source(bundle.selected_track.audio_url or "", dur)
+            if self._mode == "gd":
+                self._sync_candidate_table_selection(bundle.selected_track)
         self._suppress_editor_sync = False
         self.refetch_lyrics_btn.setEnabled(bool(self.title_edit.text().strip()))
         self._refresh_tag_diff()
         self._update_export_enabled()
         self.status_label.setText("已備妥")
+
+    def _format_gd_quality_text(self, track: GDTrack, *, include_strict_hint: bool = True) -> str:
+        q = track.quality
+        if q is None:
+            return "無法取得音訊串流"
+        src_suffix = f" ({track.source_label})"
+        if q.is_24bit_lossless:
+            detail = q.quality_label().replace("24-bit FLAC · ", "")
+            return f"24-bit 無損 · {detail}{src_suffix}"
+        strict_suffix = " · 需 24-bit" if (include_strict_hint and self.settings.strict_24bit_only) else ""
+        return f"{q.quality_label()}{src_suffix}{strict_suffix}"
+
+    def _populate_audio_source_switcher(self, bundle: TrackBundle) -> None:
+        playable = [
+            c for c in bundle.probed_counterparts
+            if c.audio_url and c.quality is not None
+        ]
+        if bundle.local_audio_path is None and len(playable) >= 2:
+            selected_idx = 0
+            cur_key = (bundle.selected_track.source, bundle.selected_track.id)
+            items: list[tuple[str, GDTrack]] = []
+            for idx, cand in enumerate(playable):
+                items.append((self._format_gd_quality_text(cand, include_strict_hint=False), cand))
+                if (cand.source, cand.id) == cur_key:
+                    selected_idx = idx
+            self.quality_badge.set_options(items, current_index=selected_idx)
+        else:
+            self.quality_badge.set_options([])
+
+    def _select_probed_counterpart(self, track: GDTrack) -> bool:
+        if self._current_bundle is None or self._current_bundle.local_audio_path is not None:
+            return False
+        target_key = (track.source, track.id)
+        for idx in range(self.quality_badge.option_count()):
+            cand = self.quality_badge.option_data(idx)
+            if isinstance(cand, GDTrack) and (cand.source, cand.id) == target_key:
+                self.quality_badge.select_option(idx, emit=True)
+                return True
+        return False
+
+    def _on_audio_source_changed(self, index: int) -> None:
+        if self._current_bundle is None or self._current_bundle.local_audio_path is not None:
+            return
+        chosen = self.quality_badge.option_data(index)
+        if not isinstance(chosen, GDTrack):
+            return
+        self._current_bundle.selected_track = chosen
+        self.selection_note_label.setText("")
+        self.selection_note_label.setVisible(False)
+        self._refresh_quality_badge(self._current_bundle)
+        dur = chosen.quality.duration_sec if chosen.quality else None
+        self._update_preview_source(chosen.audio_url or "", dur)
+        if self._mode == "gd":
+            self._sync_candidate_table_selection(chosen)
+        q_lbl = chosen.quality.quality_label() if chosen.quality else ""
+        self.status_label.setText(
+            f"已切換音源：{chosen.source_label}（{q_lbl}）" if q_lbl else f"已切換音源：{chosen.source_label}"
+        )
 
     def _refresh_tag_diff(self) -> None:
         if self._mode in ("gd", "queue") or not self._original_meta:
@@ -110,19 +181,13 @@ class _InspectorMixin:
             self.quality_badge.setText(f"本地音質：{q.quality_label()}")
         else:
             q = bundle.selected_track.quality
-            if q is None:
-                state = "neutral"
-                self.quality_badge.setText("無法取得音訊串流")
-            elif q.is_24bit_lossless:
-                state = "hi_res"
-                detail = q.quality_label().replace("24-bit FLAC · ", "")
-                self.quality_badge.setText(f"24-bit 無損 · {detail} ({bundle.selected_track.source_label})")
-            else:
-                state = "standard"
-                suffix = " · 需 24-bit" if self.settings.strict_24bit_only else ""
-                self.quality_badge.setText(f"{q.quality_label()} ({bundle.selected_track.source_label}){suffix}")
+            state = "neutral" if q is None else ("hi_res" if q.is_24bit_lossless else "standard")
+            self.quality_badge.setText(self._format_gd_quality_text(bundle.selected_track))
 
-        self.quality_badge.setToolTip(self.quality_badge.text())
+        tip = self.quality_badge.text()
+        if self.quality_badge.has_dropdown:
+            tip = f"{tip}（點擊切換已探測音源）"
+        self.quality_badge.setToolTip(tip)
         self._set_widget_prop(self.quality_badge, "qualityState", state)
         self._update_export_enabled()
 
@@ -151,6 +216,9 @@ class _InspectorMixin:
 
     def _on_lyrics_text_changed(self) -> None:
         self._invalidate_lyric_ts_cache()
+        if not self._suppress_editor_sync:
+            show_offset = self.settings.lyrics_style != LyricsStyle.PLAIN_TEXT
+            self.lyric_offset_spin.setEnabled(show_offset and bool(self.lyrics_edit.toPlainText().strip()))
         self._on_editor_field_changed()
 
     def _sync_copy_url_visibility(self) -> None:
@@ -174,9 +242,10 @@ class _InspectorMixin:
 
     def _reset_preview_controls(self, *, has_src: bool) -> None:
         self.preview_play_btn.setText("試聽")
-        self.preview_play_btn.setIcon(make_icon("play", self._palette.text, size=12))
+        self.preview_play_btn.setIcon(make_icon("play", self._palette.text, size=14))
         self.preview_play_btn.setEnabled(has_src)
         self.preview_stop_btn.setEnabled(False)
+        self.preview_stop_btn.setIcon(make_icon("stop", self._palette.text_tertiary, size=14))
         self.preview_slider.setEnabled(False)
         self.preview_slider.blockSignals(True)
         self.preview_slider.setValue(0)
@@ -198,13 +267,15 @@ class _InspectorMixin:
     def _on_preview_state_changed(self, state: str) -> None:
         if state == "playing":
             self.preview_play_btn.setText("暫停")
-            self.preview_play_btn.setIcon(make_icon("pause", self._palette.text, size=12))
+            self.preview_play_btn.setIcon(make_icon("pause", self._palette.text, size=14))
             self.preview_stop_btn.setEnabled(True)
+            self.preview_stop_btn.setIcon(make_icon("stop", self._palette.text, size=14))
             self.preview_slider.setEnabled(True)
         elif state == "paused":
             self.preview_play_btn.setText("繼續")
-            self.preview_play_btn.setIcon(make_icon("play", self._palette.text, size=12))
+            self.preview_play_btn.setIcon(make_icon("play", self._palette.text, size=14))
             self.preview_stop_btn.setEnabled(True)
+            self.preview_stop_btn.setIcon(make_icon("stop", self._palette.text, size=14))
             self.preview_slider.setEnabled(True)
         else:
             self._reset_preview_controls(has_src=bool(self._preview_source))
@@ -333,7 +404,14 @@ class _InspectorMixin:
     def _update_volume_icon(self) -> None:
         val = self.preview_volume_slider.value()
         icon_name = "volume_mute" if val <= 0 else ("volume_low" if val < 50 else "volume_high")
-        self.preview_mute_btn.setIcon(make_icon(icon_name, self._palette.muted, size=14))
+        col = self._palette.muted if val <= 0 else self._palette.text
+        self.preview_mute_btn.setIcon(make_icon(icon_name, col, size=16))
+
+    def _update_more_tags_icon(self) -> None:
+        expanded = self.more_tags_btn.isChecked()
+        icon_name = "chevron_down" if expanded else "chevron_right"
+        col = self._palette.accent if expanded else self._palette.muted
+        self.more_tags_btn.setIcon(make_icon(icon_name, col, size=12))
 
     def _toggle_more_tags(self, _checked: bool = False, *, animate: bool | None = None) -> None:
         if self._more_tags_anim is not None:
@@ -342,7 +420,7 @@ class _InspectorMixin:
 
         show = not self.more_tags_widget.isVisible()
         self.more_tags_btn.setChecked(show)
-        self.more_tags_btn.setText("進階標籤 ▾" if show else "進階標籤 ▸")
+        self._update_more_tags_icon()
 
         if not self._should_animate(animate):
             self.more_tags_widget.setMaximumHeight(16777215)
@@ -515,6 +593,7 @@ class _InspectorMixin:
                     break
         self.lyric_combo.blockSignals(False)
 
+        self._raw_lyric_offset_ms = 0
         self._update_lyric_type_badge(selected)
         self._highlight_lyric_line(None)
         lyr_text = selected.text if selected is not None else ""
@@ -526,6 +605,7 @@ class _InspectorMixin:
         cand = self.lyric_combo.itemData(index)
         if isinstance(cand, LyricResult):
             self._suppress_editor_sync = True
+            self._raw_lyric_offset_ms = 0
             self._update_lyric_type_badge(cand)
             self._highlight_lyric_line(None)
             self.lyrics_edit.setPlainText(cand.text)
@@ -541,12 +621,24 @@ class _InspectorMixin:
         show_offset = self.settings.lyrics_style != LyricsStyle.PLAIN_TEXT
         has_text = bool(self.lyrics_edit.toPlainText().strip())
         active = self.lyric_combo.currentData()
-        offset_ms = active.offset_ms if isinstance(active, LyricResult) else 0
-        self.offset_reset_btn.setText("0.0s" if offset_ms == 0 else f"{offset_ms / 1000:+.1f}s")
-        self.offset_segment_group.setVisible(show_offset)
-        for btn in self._offset_widgets:
-            btn.setVisible(show_offset)
-            btn.setEnabled(show_offset and has_text)
+        offset_ms = active.offset_ms if isinstance(active, LyricResult) else self._raw_lyric_offset_ms
+        target_sec = 0.0 if offset_ms == 0 else round(offset_ms / 1000.0, 1)
+        self.lyric_offset_spin.blockSignals(True)
+        self.lyric_offset_spin.setValue(target_sec)
+        self.lyric_offset_spin.blockSignals(False)
+        self.lyric_offset_spin.setVisible(show_offset)
+        self.lyric_offset_spin.setEnabled(show_offset and has_text)
+
+    def _on_lyric_offset_changed(self, value_sec: float) -> None:
+        if self.settings.lyrics_style == LyricsStyle.PLAIN_TEXT:
+            return
+        target_ms = int(round(value_sec * 1000.0))
+        active = self.lyric_combo.currentData()
+        current_ms = active.offset_ms if isinstance(active, LyricResult) else self._raw_lyric_offset_ms
+        delta_ms = target_ms - current_ms
+        if delta_ms == 0:
+            return
+        self._shift_active_lyrics(delta_ms)
 
     def _shift_active_lyrics(self, delta_ms: int, *, reset: bool = False) -> None:
         if self.settings.lyrics_style == LyricsStyle.PLAIN_TEXT:
@@ -581,14 +673,16 @@ class _InspectorMixin:
             self.lyrics_edit.setPlainText(active.text)
             self._suppress_editor_sync = False
         else:
-            if reset:
+            actual_delta = (-self._raw_lyric_offset_ms) if reset else delta_ms
+            if actual_delta == 0:
                 return
             cur_text = self.lyrics_edit.toPlainText()
             if not cur_text.strip():
                 return
+            self._raw_lyric_offset_ms += actual_delta
             self._suppress_editor_sync = True
             self._highlight_lyric_line(None)
-            self.lyrics_edit.setPlainText(shift_lrc_timestamps(cur_text, delta_ms))
+            self.lyrics_edit.setPlainText(shift_lrc_timestamps(cur_text, actual_delta))
             self._suppress_editor_sync = False
 
         self._sync_offset_controls()
