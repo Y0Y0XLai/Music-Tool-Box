@@ -1,0 +1,781 @@
+"""LDDC verbatim original-only lyrics fetcher with profanity uncensoring and GD fallback."""
+
+from __future__ import annotations
+
+import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from difflib import SequenceMatcher
+from typing import Callable
+
+from LDDC.common.models import Lyrics, LyricsData, LyricsFormat, LyricsLine, LyricsType, LyricsWord, SearchType, SongInfo, Source
+from LDDC.common.time import ms2formattime, ms2roundedtime
+from LDDC.core.algorithm import calculate_artist_score, calculate_title_score, text_difference
+from LDDC.core.api.lyrics import get_lyrics, search
+from LDDC.core.converter.lrc import lyrics_line2str
+
+from .matcher import detect_variant_tokens, strip_benign_edition
+from .models import LyricResult, LyricsStyle
+
+_SOURCE_NAMES = {
+    Source.QM: "QQ音樂",
+    Source.KG: "酷狗",
+    Source.NE: "網易雲",
+    Source.LRCLIB: "LRCLIB",
+}
+
+_SOURCE_PRIORITY = {
+    Source.QM: 0,
+    Source.KG: 1,
+    Source.NE: 2,
+    Source.LRCLIB: 3,
+}
+
+_CENSOR_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9'*])(?:[A-Za-z]+\*{2,}[A-Za-z']*|[A-Za-z']*\*{2,}[A-Za-z]+|[A-Za-z]+\*+[A-Za-z']+|\*{4,})(?![A-Za-z0-9'*])"
+)
+_ALIGN_TOKEN_RE = re.compile(r"[A-Za-z0-9'*]+")
+_CREDIT_LINE_RE = re.compile(r"\*{2,}\s*(?:歌詞|歌词|music|powered)", re.IGNORECASE)
+_META_HEADER_LINE_RE = re.compile(r"^\[[a-zA-Z]+:[^\]]*\]$")
+_TIMESTAMP_TAG_RE = re.compile(r"[\[<]\d{1,3}:\d{2}(?:\.\d{1,3})?[\]>]")
+_SHIFT_TS_RE = re.compile(r"([\[<])(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?([\]>])")
+_FIRST_LINE_TS_RE = re.compile(r"^\s*\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]")
+
+
+def _parse_ts_parts(mm: int, ss: int, frac: str | None) -> tuple[int, int]:
+    if frac is None:
+        ms_part = 0
+        digits = 0
+    elif len(frac) == 1:
+        ms_part = int(frac) * 100
+        digits = 1
+    elif len(frac) == 2:
+        ms_part = int(frac) * 10
+        digits = 2
+    else:
+        ms_part = int(frac[:3])
+        digits = 3
+    return (mm * 60 + ss) * 1000 + ms_part, digits
+
+
+def shift_lrc_timestamps(text: str, offset_ms: int) -> str:
+    """Shift all bracket/angle LRC timestamps in `text` by `offset_ms`, clamping at 0."""
+    if not text or offset_ms == 0:
+        return text
+
+    def _replace(match: re.Match[str]) -> str:
+        open_br, m_str, s_str, frac, close_br = match.groups()
+        base_ms, digits = _parse_ts_parts(int(m_str), int(s_str), frac)
+        shifted = max(0, base_ms + offset_ms)
+        total_s, rem_ms = divmod(shifted, 1000)
+        m_out, s_out = divmod(total_s, 60)
+        if digits == 0:
+            body = f"{m_out:02d}:{s_out:02d}"
+        elif digits == 1:
+            body = f"{m_out:02d}:{s_out:02d}.{rem_ms // 100:01d}"
+        elif digits == 2:
+            body = f"{m_out:02d}:{s_out:02d}.{rem_ms // 10:02d}"
+        else:
+            body = f"{m_out:02d}:{s_out:02d}.{rem_ms:03d}"
+        return f"{open_br}{body}{close_br}"
+
+    had_trailing_nl = text.endswith("\n")
+    out_lines: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if (
+            not stripped
+            or _META_HEADER_LINE_RE.match(stripped)
+            or _CREDIT_LINE_RE.search(stripped)
+            or stripped.startswith("[999:")
+        ):
+            out_lines.append(line)
+        else:
+            out_lines.append(_SHIFT_TS_RE.sub(_replace, line))
+    res = "\n".join(out_lines)
+    if had_trailing_nl:
+        res += "\n"
+    return res
+
+
+def shift_lddc_lyrics(lyrics: Lyrics, offset_ms: int) -> Lyrics:
+    """Return a copy of LDDC `Lyrics` with all original timestamps shifted by `offset_ms`."""
+    orig_lines = lyrics.get("orig")
+    if offset_ms == 0 or not orig_lines:
+        return lyrics
+    new_lines: list[LyricsLine] = []
+    for line in orig_lines:
+        l_start = max(0, line.start + offset_ms) if line.start is not None else None
+        l_end = max(0, line.end + offset_ms) if line.end is not None else None
+        new_words = [
+            LyricsWord(
+                max(0, w.start + offset_ms) if w.start is not None else None,
+                max(0, w.end + offset_ms) if w.end is not None else None,
+                w.text,
+            )
+            for w in line.words
+        ]
+        new_lines.append(LyricsLine(l_start, l_end, new_words))
+
+    shifted = Lyrics(lyrics.info)
+    shifted.types = dict(lyrics.types)
+    shifted.tags = dict(lyrics.tags)
+    shifted["orig"] = LyricsData(new_lines)
+    return shifted
+
+
+def find_active_lyric_line(text: str, position_sec: float) -> int | None:
+    """Return 0-based line index matching `position_sec` in synced LRC text, or None."""
+    if not text:
+        return None
+    threshold = max(0.0, float(position_sec)) + 0.05
+    active_idx: int | None = None
+    active_sec = -1.0
+    for idx, raw_line in enumerate(text.splitlines()):
+        stripped = raw_line.strip()
+        if not stripped or _META_HEADER_LINE_RE.match(stripped) or _CREDIT_LINE_RE.search(stripped):
+            continue
+        m = _FIRST_LINE_TS_RE.match(stripped)
+        if m is None:
+            continue
+        ms_val, _ = _parse_ts_parts(int(m.group(1)), int(m.group(2)), m.group(3))
+        if ms_val >= 900 * 60 * 1000:
+            continue
+        ts_sec = ms_val / 1000.0
+        if ts_sec <= threshold and ts_sec >= active_sec:
+            active_sec = ts_sec
+            active_idx = idx
+    return active_idx
+
+
+def parse_line_timestamp_sec(line_text: str) -> float | None:
+    """Extract the leading LRC timestamp in seconds from one lyric line, or None."""
+    stripped = (line_text or "").strip()
+    if not stripped or _META_HEADER_LINE_RE.match(stripped) or stripped.startswith("[999:"):
+        return None
+    m = _FIRST_LINE_TS_RE.match(stripped)
+    if not m:
+        return None
+    ms_val, _ = _parse_ts_parts(int(m.group(1)), int(m.group(2)), m.group(3))
+    if ms_val >= 900 * 60 * 1000:
+        return None
+    return ms_val / 1000.0
+
+
+def strip_lrc_timestamps(lrc_text: str) -> str:
+    """Convert timed LRC/Enhanced LRC text into clean timestamp-free plain text lyrics."""
+    if not lrc_text:
+        return ""
+    out_lines: list[str] = []
+    for raw_line in lrc_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if _META_HEADER_LINE_RE.match(stripped):
+            continue
+        if _CREDIT_LINE_RE.search(stripped):
+            continue
+        clean = _TIMESTAMP_TAG_RE.sub("", stripped).strip()
+        if clean:
+            out_lines.append(clean)
+    return ("\n".join(out_lines) + "\n") if out_lines else ""
+
+
+def count_censored_tokens(text: str) -> int:
+    """Count profanity-masked tokens (e.g. f**k, b***h, *****) while ignoring credit banners."""
+    if not text:
+        return 0
+    total = 0
+    for line in text.splitlines():
+        if _CREDIT_LINE_RE.search(line):
+            continue
+        # Strip leading [tag:...] metadata headers like [ti:...], [ar:...], [al:...]
+        stripped = re.sub(r"^\[[a-zA-Z]+:[^\]]*\]$", "", line.strip())
+        if not stripped:
+            continue
+        # Strip inline timestamps with empty string so character-split masks (e.g. f<ts>*<ts>*<ts>k) stay contiguous
+        clean_line = re.sub(r"[\[<]\d{2,3}:\d{2}\.\d{2,3}[\]>]", "", stripped)
+        total += len(_CENSOR_TOKEN_RE.findall(clean_line))
+    return total
+
+
+def _line_text(line: LyricsLine) -> str:
+    return "".join(w.text for w in line.words)
+
+
+def _line_start_ms(line: LyricsLine) -> int | None:
+    if line.words and line.words[0].start is not None:
+        return line.words[0].start
+    return line.start
+
+
+def _mask_matches_word(mask_tok: str, ref_tok: str) -> bool:
+    """Check whether an uncensored English word plausibly matches a *-masked token."""
+    m = mask_tok.lower().strip("'")
+    r = ref_tok.lower().strip("'")
+    if "*" not in m or "*" in r or not r.isalpha():
+        return False
+
+    if set(m) == {"*"}:
+        return len(m) >= 4 and abs(len(r) - len(m)) <= 2
+
+    if abs(len(r) - len(m)) > 3:
+        return False
+
+    parts = re.split(r"(\*+)", m)
+    regex_parts = ["^"]
+    for part in parts:
+        if not part:
+            continue
+        if set(part) == {"*"}:
+            k = len(part)
+            regex_parts.append(f"[a-z]{{{max(1, k - 2)},{k + 3}}}")
+        else:
+            regex_parts.append(re.escape(part))
+    if m.endswith("in") and r.endswith("ing"):
+        regex_parts.append("g?")
+    elif m.endswith("ing") and r.endswith("in"):
+        # Allow mother****kin vs motherfucking if trailing g omitted
+        if regex_parts[-1].endswith("g"):
+            regex_parts[-1] = regex_parts[-1][:-1] + "g?"
+    regex_parts.append("$")
+    return bool(re.match("".join(regex_parts), r))
+
+
+def _preserve_case(mask_tok: str, ref_tok: str, is_line_start: bool) -> str:
+    if mask_tok and mask_tok[0].isalpha():
+        return ref_tok[0].upper() + ref_tok[1:] if mask_tok[0].isupper() else ref_tok.lower()
+    if is_line_start and ref_tok:
+        return ref_tok[0].upper() + ref_tok[1:]
+    return ref_tok.lower()
+
+
+def _best_reference_line(
+    target_line: LyricsLine,
+    ref_lines: list[LyricsLine],
+) -> LyricsLine | None:
+    t_ms = _line_start_ms(target_line)
+    t_text = _line_text(target_line)
+    t_words = [m.group(0).lower() for m in _ALIGN_TOKEN_RE.finditer(t_text) if "*" not in m.group(0)]
+
+    candidates: list[LyricsLine] = []
+    if t_ms is not None:
+        candidates = [
+            rl
+            for rl in ref_lines
+            if (r_ms := _line_start_ms(rl)) is not None and abs(r_ms - t_ms) <= 3500
+        ]
+    if not candidates:
+        candidates = ref_lines
+
+    best_line: LyricsLine | None = None
+    best_score = -1.0
+
+    for rl in candidates:
+        r_text = _line_text(rl)
+        if not r_text.strip() or _CENSOR_TOKEN_RE.search(r_text):
+            continue
+        r_words = [m.group(0).lower() for m in _ALIGN_TOKEN_RE.finditer(r_text)]
+        if not r_words:
+            continue
+
+        if t_words:
+            overlap = SequenceMatcher(None, t_words, r_words).ratio()
+        else:
+            overlap = 0.0
+
+        r_ms = _line_start_ms(rl)
+        time_bonus = 0.0
+        if t_ms is not None and r_ms is not None:
+            time_bonus = max(0.0, 1.0 - abs(r_ms - t_ms) / 3500.0) * 0.25
+
+        score = overlap + time_bonus
+        if overlap >= 0.45 and score > best_score:
+            best_score = score
+            best_line = rl
+
+    return best_line
+
+
+def uncensor_lddc_lyrics(
+    verbatim_lyrics: Lyrics,
+    reference_lyrics: Lyrics,
+) -> tuple[Lyrics, int]:
+    """Restore *-masked profanity inside LDDC verbatim lyrics using an uncensored reference, preserving timestamps."""
+    orig_lines = verbatim_lyrics.get("orig")
+    ref_lines = reference_lyrics.get("orig")
+    if not orig_lines or not ref_lines:
+        return verbatim_lyrics, 0
+
+    restored_total = 0
+    new_lines: list[LyricsLine] = []
+
+    for line in orig_lines:
+        full_text = _line_text(line)
+        if not _CENSOR_TOKEN_RE.search(full_text):
+            new_lines.append(line)
+            continue
+
+        ref_line = _best_reference_line(line, list(ref_lines))
+        if ref_line is None:
+            new_lines.append(line)
+            continue
+
+        # Map each masked token in the line to word index + span inside the line
+        line_tokens = list(_ALIGN_TOKEN_RE.finditer(full_text))
+        ref_tokens = [m.group(0) for m in _ALIGN_TOKEN_RE.finditer(_line_text(ref_line))]
+        if not line_tokens or not ref_tokens:
+            new_lines.append(line)
+            continue
+
+        line_lower = [m.group(0).lower() for m in line_tokens]
+        ref_lower = [rt.lower() for rt in ref_tokens]
+        matcher = SequenceMatcher(None, line_lower, ref_lower)
+
+        replacements: dict[tuple[int, int], str] = {}
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag != "replace":
+                continue
+            if i2 - i1 == j2 - j1:
+                for k in range(i2 - i1):
+                    m_match = line_tokens[i1 + k]
+                    m_tok = m_match.group(0)
+                    r_tok = ref_tokens[j1 + k]
+                    if _CENSOR_TOKEN_RE.fullmatch(m_tok) and _mask_matches_word(m_tok, r_tok):
+                        replacements[(m_match.start(), m_match.end())] = _preserve_case(
+                            m_tok, r_tok, (i1 + k == 0)
+                        )
+            else:
+                # Handle edge-aligned mismatches like ["*****", "outta"] vs ["bitch", "out", "of"]
+                if j2 > j1:
+                    m_first = line_tokens[i1]
+                    if _CENSOR_TOKEN_RE.fullmatch(m_first.group(0)) and _mask_matches_word(
+                        m_first.group(0), ref_tokens[j1]
+                    ):
+                        replacements[(m_first.start(), m_first.end())] = _preserve_case(
+                            m_first.group(0), ref_tokens[j1], (i1 == 0)
+                        )
+                    m_last = line_tokens[i2 - 1]
+                    if (
+                        (m_last.start(), m_last.end()) not in replacements
+                        and _CENSOR_TOKEN_RE.fullmatch(m_last.group(0))
+                        and _mask_matches_word(m_last.group(0), ref_tokens[j2 - 1])
+                    ):
+                        replacements[(m_last.start(), m_last.end())] = _preserve_case(
+                            m_last.group(0), ref_tokens[j2 - 1], (i2 - 1 == 0)
+                        )
+
+        if not replacements:
+            new_lines.append(line)
+            continue
+
+        # Apply character-span replacements across single or multi-LyricsWord spans
+        char_map: dict[int, tuple[tuple[int, int], str]] = {}
+        for span, rep in replacements.items():
+            for pos in range(span[0], span[1]):
+                char_map[pos] = (span, rep)
+
+        new_words: list[LyricsWord] = []
+        cursor = 0
+        for w in line.words:
+            w_start = cursor
+            w_end = cursor + len(w.text)
+            cursor = w_end
+
+            if not any(pos in char_map for pos in range(w_start, w_end)):
+                new_words.append(w)
+                continue
+
+            out_chars: list[str] = []
+            for pos in range(w_start, w_end):
+                entry = char_map.get(pos)
+                if entry is None:
+                    out_chars.append(full_text[pos])
+                else:
+                    (s0, s1), rep = entry
+                    if len(rep) == (s1 - s0):
+                        out_chars.append(rep[pos - s0])
+                    elif pos == s0:
+                        out_chars.append(rep)
+            new_words.append(LyricsWord(w.start, w.end, "".join(out_chars)))
+
+        restored_total += len(replacements)
+        new_lines.append(LyricsLine(line.start, line.end, new_words))
+
+    if restored_total == 0:
+        return verbatim_lyrics, 0
+
+    patched_lyrics = Lyrics(verbatim_lyrics.info)
+    patched_lyrics.types = dict(verbatim_lyrics.types)
+    patched_lyrics.tags = dict(verbatim_lyrics.tags)
+    patched_lyrics["orig"] = LyricsData(new_lines)
+    return patched_lyrics, restored_total
+
+
+def format_lddc_lyrics_orig_only(
+    lyrics: Lyrics,
+    style: LyricsStyle,
+    ms_digits: int = 3,
+    title: str = "",
+    artist: str = "",
+    album: str = "",
+) -> str:
+    """Format LDDC Lyrics using ONLY original-language lines (`orig`), discarding translations/roma."""
+    orig_lines = lyrics.get("orig")
+    if not orig_lines:
+        return ""
+
+    if style == LyricsStyle.PLAIN_TEXT:
+        plain_lines = [text for line in orig_lines if (text := _line_text(line).strip())]
+        return ("\n".join(plain_lines) + "\n") if plain_lines else ""
+
+    orig_type = lyrics.types.get("orig")
+    if orig_type == LyricsType.VERBATIM:
+        match style:
+            case LyricsStyle.ENHANCED_LRC:
+                fmt = LyricsFormat.ENHANCEDLRC
+            case LyricsStyle.VERBATIM_LRC:
+                fmt = LyricsFormat.VERBATIMLRC
+            case LyricsStyle.LINE_LRC:
+                fmt = LyricsFormat.LINEBYLINELRC
+    else:
+        fmt = LyricsFormat.LINEBYLINELRC
+
+    ms_converter = ms2roundedtime if ms_digits == 2 else ms2formattime
+
+    header_lines: list[str] = []
+    if title:
+        header_lines.append(f"[ti:{title}]")
+    if artist:
+        header_lines.append(f"[ar:{artist}]")
+    if album:
+        header_lines.append(f"[al:{album}]")
+
+    body_lines: list[str] = []
+    for line in orig_lines:
+        line_start = (
+            line.words[0].start
+            if line.words and line.words[0].start is not None
+            else line.start
+        )
+        line_end = (
+            line.words[-1].end
+            if line.words and line.words[-1].end is not None
+            else line.end
+        )
+        rendered = lyrics_line2str(
+            line,
+            fmt,
+            line_start_time=line_start,
+            line_end_time=line_end,
+            ms_converter=ms_converter,
+        )
+        if rendered.strip():
+            body_lines.append(rendered)
+
+    if not body_lines:
+        return ""
+    if header_lines:
+        return "\n".join(header_lines) + "\n\n" + "\n".join(body_lines) + "\n"
+    return "\n".join(body_lines) + "\n"
+
+
+def reformat_lyric_result(
+    result: LyricResult,
+    style: LyricsStyle,
+    ms_digits: int = 3,
+    title: str = "",
+    artist: str = "",
+    album: str = "",
+) -> str:
+    """Re-render an existing LyricResult into a different LyricsStyle locally without re-fetching."""
+    if result.raw_lyrics is not None:
+        return format_lddc_lyrics_orig_only(
+            result.raw_lyrics,
+            style=style,
+            ms_digits=ms_digits,
+            title=title,
+            artist=artist,
+            album=album,
+        )
+    base_text = result.raw_text or result.text
+    if style == LyricsStyle.PLAIN_TEXT:
+        return strip_lrc_timestamps(base_text)
+    return base_text
+
+
+def _score_lddc_song(
+    clean_title: str,
+    artists: list[str],
+    album: str,
+    duration_ms: int | None,
+    candidate: SongInfo,
+    query_variants: set[str],
+) -> float | None:
+    if duration_ms and candidate.duration and abs(duration_ms - candidate.duration) > 4000:
+        return None
+
+    cand_title = candidate.title or ""
+    cand_clean_title = strip_benign_edition(cand_title) or cand_title
+    title_score = max(
+        calculate_title_score(clean_title, cand_title),
+        calculate_title_score(clean_title, cand_clean_title),
+    )
+
+    cand_artist = candidate.str_artist
+    artist_str = " / ".join(a for a in artists if a)
+    artist_score = calculate_artist_score(artist_str, cand_artist) if artist_str and cand_artist else None
+    album_score = (
+        max(text_difference(album.lower(), candidate.album.lower()) * 100, 0.0)
+        if album and candidate.album
+        else None
+    )
+
+    if artist_score is not None:
+        if album_score is not None:
+            score = max(
+                title_score * 0.5 + artist_score * 0.5,
+                title_score * 0.5 + artist_score * 0.35 + album_score * 0.15,
+            )
+        else:
+            score = title_score * 0.5 + artist_score * 0.5
+    elif album_score is not None:
+        score = max(title_score * 0.7 + album_score * 0.3, title_score * 0.8)
+    else:
+        score = title_score
+
+    if title_score < 35:
+        score = max(0.0, score - 35.0)
+
+    cand_variants = detect_variant_tokens(f"{cand_title} {candidate.album or ''}")
+    if cand_variants - query_variants:
+        score -= 40.0
+
+    return round(score, 2)
+
+
+def _search_and_fetch_source(
+    source: Source,
+    clean_title: str,
+    artists: list[str],
+    album: str,
+    duration_ms: int | None,
+    style: LyricsStyle,
+    ms_digits: int,
+    orig_title: str,
+    orig_artist: str,
+    orig_album: str,
+    min_score: float = 50.0,
+) -> list[tuple[Source, LyricResult]]:
+    primary_artist = artists[0] if artists else ""
+    keywords: list[str] = []
+    if primary_artist:
+        keywords.append(f"{primary_artist} {clean_title}".strip())
+    keywords.append(clean_title)
+
+    query_variants = detect_variant_tokens(orig_title)
+    scored_candidates: list[tuple[float, SongInfo]] = []
+
+    for kw in keywords:
+        try:
+            results = search(source, kw, SearchType.SONG, page=1)
+        except Exception:
+            continue
+
+        for item in results:
+            if not isinstance(item, SongInfo):
+                continue
+            sc = _score_lddc_song(clean_title, artists, album, duration_ms, item, query_variants)
+            if sc is not None and sc >= min_score:
+                scored_candidates.append((sc, item))
+
+        if scored_candidates:
+            break
+
+    if not scored_candidates:
+        return []
+
+    scored_candidates.sort(key=lambda pair: pair[0], reverse=True)
+    fetched: list[tuple[Source, LyricResult]] = []
+
+    for sc, song_info in scored_candidates[:2]:
+        try:
+            lyrics = get_lyrics(song_info)
+        except Exception:
+            continue
+
+        try:
+            if lyrics.is_inst():
+                continue
+        except Exception:
+            pass
+
+        formatted = format_lddc_lyrics_orig_only(
+            lyrics,
+            style=style,
+            ms_digits=ms_digits,
+            title=orig_title or (song_info.title or ""),
+            artist=orig_artist or song_info.str_artist,
+            album=orig_album or (song_info.album or ""),
+        )
+        if not formatted.strip():
+            continue
+
+        is_verbatim = lyrics.types.get("orig") == LyricsType.VERBATIM
+        src_name = _SOURCE_NAMES.get(source, source.name)
+        mode_tag = "逐字原文" if is_verbatim else "逐行原文"
+        censor_cnt = count_censored_tokens(formatted)
+        fetched.append(
+            (
+                source,
+                LyricResult(
+                    text=formatted,
+                    source_label=f"{src_name}（{mode_tag}）",
+                    is_verbatim=is_verbatim,
+                    raw_source=source.name,
+                    match_score=sc,
+                    track_summary=f"{song_info.str_artist} - {song_info.title or ''}".strip(" -"),
+                    censor_count=censor_cnt,
+                    uncensored_from="",
+                    short_source=src_name,
+                    raw_lyrics=lyrics,
+                ),
+            )
+        )
+
+    return fetched
+
+
+def fetch_best_lyrics(
+    title: str,
+    artists: list[str],
+    album: str = "",
+    duration_sec: float | None = None,
+    style: LyricsStyle = LyricsStyle.ENHANCED_LRC,
+    ms_digits: int = 3,
+    gd_fallback_fn: Callable[[], str] | None = None,
+) -> tuple[LyricResult | None, list[LyricResult]]:
+    """Fetch verbatim original-only lyrics via LDDC (with LRCLIB uncensoring); GD fallback only if LDDC fails."""
+    clean_title = strip_benign_edition(title) or title.strip()
+    if not clean_title:
+        return None, []
+
+    orig_artist = " / ".join(a for a in artists if a)
+    duration_ms = int(round(duration_sec * 1000)) if duration_sec else None
+
+    all_sources = (Source.QM, Source.KG, Source.NE, Source.LRCLIB)
+    collected: list[tuple[Source, LyricResult]] = []
+
+    with ThreadPoolExecutor(max_workers=len(all_sources)) as pool:
+        futures = {
+            pool.submit(
+                _search_and_fetch_source,
+                src,
+                clean_title,
+                artists,
+                album,
+                duration_ms,
+                style,
+                ms_digits,
+                title,
+                orig_artist,
+                album,
+            ): src
+            for src in all_sources
+        }
+        for fut in as_completed(futures):
+            try:
+                collected.extend(fut.result())
+            except Exception:
+                continue
+
+    if collected:
+        # Pick best uncensored reference (prefer LRCLIB, else any clean high-scoring source)
+        clean_refs = [
+            (src, res)
+            for src, res in collected
+            if res.censor_count == 0 and res.raw_lyrics is not None and res.match_score >= 55.0
+        ]
+        clean_refs.sort(
+            key=lambda pair: (
+                0 if pair[0] == Source.LRCLIB else 1,
+                -pair[1].match_score,
+            )
+        )
+        best_ref = clean_refs[0][1] if clean_refs else None
+
+        augmented: list[tuple[Source, LyricResult]] = list(collected)
+        if best_ref is not None and best_ref.raw_lyrics is not None:
+            for src, res in collected:
+                if not res.is_verbatim or res.censor_count <= 0 or res.raw_lyrics is None:
+                    continue
+                if res.raw_lyrics is best_ref.raw_lyrics:
+                    continue
+                patched_lyrics, restored = uncensor_lddc_lyrics(res.raw_lyrics, best_ref.raw_lyrics)
+                if restored > 0:
+                    patched_text = format_lddc_lyrics_orig_only(
+                        patched_lyrics,
+                        style=style,
+                        ms_digits=ms_digits,
+                        title=title,
+                        artist=orig_artist,
+                        album=album,
+                    )
+                    remaining = count_censored_tokens(patched_text)
+                    ref_name = best_ref.short_source or best_ref.raw_source
+                    src_name = res.short_source or res.raw_source
+                    augmented.append(
+                        (
+                            src,
+                            LyricResult(
+                                text=patched_text,
+                                source_label=f"{src_name}（逐字原文 · 已還原*）",
+                                is_verbatim=True,
+                                raw_source=res.raw_source,
+                                match_score=res.match_score,
+                                track_summary=res.track_summary,
+                                censor_count=remaining,
+                                uncensored_from=ref_name,
+                                short_source=src_name,
+                                raw_lyrics=patched_lyrics,
+                            ),
+                        )
+                    )
+
+        best_score = max(res.match_score for _, res in augmented)
+        augmented.sort(
+            key=lambda pair: (
+                0 if pair[1].is_verbatim else 1,
+                0 if pair[1].censor_count == 0 else 1,
+                0 if not pair[1].uncensored_from else 1,
+                0 if (best_score - pair[1].match_score) <= 12.0 else 1,
+                _SOURCE_PRIORITY.get(pair[0], 99),
+                -pair[1].match_score,
+            )
+        )
+        ordered = [res for _, res in augmented]
+        return ordered[0], ordered
+
+    if gd_fallback_fn is not None:
+        try:
+            gd_text = (gd_fallback_fn() or "").strip()
+        except Exception:
+            gd_text = ""
+        if gd_text:
+            raw_lrc = gd_text + "\n"
+            rendered = strip_lrc_timestamps(raw_lrc) if style == LyricsStyle.PLAIN_TEXT else raw_lrc
+            fb = LyricResult(
+                text=rendered,
+                source_label="GD 備援（逐行原文）",
+                is_verbatim=False,
+                raw_source="GD",
+                match_score=0.0,
+                track_summary=f"{orig_artist} - {title}".strip(" -"),
+                censor_count=count_censored_tokens(raw_lrc),
+                uncensored_from="",
+                short_source="GD",
+                raw_lyrics=None,
+                raw_text=raw_lrc,
+            )
+            return fb, [fb]
+
+    return None, []

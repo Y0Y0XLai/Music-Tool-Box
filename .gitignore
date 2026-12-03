@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+output/
+settings.json
+tasks.json
+dist/
+build/
+*.egg-info/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log

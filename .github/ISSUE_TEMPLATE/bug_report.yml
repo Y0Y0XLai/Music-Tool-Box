@@ -1,0 +1,55 @@
+name: 問題回報 (Bug Report)
+description: 回報程式錯誤、閃退、標籤寫入失敗或歌詞／音質匹配異常
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: run_mode
+    attributes:
+      label: 使用方式與版本
+      description: 你是透過 Releases 下載免安裝版，還是從原始碼啟動？
+      options:
+        - GitHub Releases 免安裝可攜版 (.zip / MusicToolBox.exe)
+        - 從原始碼執行 (run.bat / uv run)
+    validations:
+      required: true
+
+  - type: input
+    id: app_version
+    attributes:
+      label: 軟體版本或 Commit
+      description: 例如 v0.1.0 或 git commit hash
+      placeholder: v0.1.0
+
+  - type: input
+    id: windows_version
+    attributes:
+      label: Windows 作業系統版本
+      placeholder: Windows 11 24H2 (x64)
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: 問題描述
+      description: 請簡潔說明發生的問題（若與音檔或搜尋有關，請描述音檔格式如 .flac / .mp3 與搜尋模式）
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 重現步驟
+      placeholder: |
+        1. 切換到「...」分頁
+        2. 搜尋或選取「...」
+        3. 點擊「...」後出現錯誤
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 預期行為與補充資訊
+      description: 正常情況下應該如何運作？如有錯誤訊息文字、狀態列提示或畫面截圖，請一併貼於此處（勿附上含有個人隱私或具版權之完整音檔）。

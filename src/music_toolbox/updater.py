@@ -1,0 +1,454 @@
+"""GitHub Releases updater with SHA-256 verification and atomic Windows restart helper."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+import httpx
+
+from . import __version__
+from .formatting import SpeedTracker
+from .models import DownloadCancelledError
+
+APP_VERSION = __version__
+DEFAULT_GITHUB_REPO = "Y0Y0XLai/Music-Tool-Box"
+
+_SEMVER_RE = re.compile(r"^\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?")
+_GITHUB_URL_RE = re.compile(r"github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", re.IGNORECASE)
+_REPO_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_SHA256_RE = re.compile(r"\b([0-9a-fA-F]{64})\b")
+
+
+@dataclass(slots=True)
+class ReleaseInfo:
+    """Metadata describing one GitHub Release candidate and its Windows portable asset."""
+
+    version: str
+    tag_name: str
+    title: str
+    body: str
+    html_url: str
+    asset_name: str
+    asset_url: str
+    asset_size: int = 0
+    sha256_url: str = ""
+    published_at: str = ""
+
+
+def _version_sort_key(raw: str) -> tuple[tuple[int, ...], int, str]:
+    m = _SEMVER_RE.match(raw or "")
+    if not m:
+        return ((0, 0, 0), 0, "")
+    nums = tuple(int(g or 0) for g in m.groups()[:3])
+    pre = (m.group(4) or "").lower()
+    # Stable release (empty prerelease) ranks higher than any prerelease of identical numbers
+    return (nums, 1 if not pre else 0, pre)
+
+
+def is_newer_version(remote: str, current: str = APP_VERSION) -> bool:
+    """Return True if `remote` represents a strictly newer semantic version than `current`."""
+    return _version_sort_key(remote) > _version_sort_key(current)
+
+
+def normalize_github_repo(raw: Any) -> str:
+    """Normalize an `owner/repo` slug or GitHub repository URL into `owner/repo`, else `""`."""
+    if not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    m = _GITHUB_URL_RE.search(cleaned)
+    if m:
+        cleaned = m.group(1)
+    cleaned = cleaned.removesuffix(".git").strip("/")
+    return cleaned if _REPO_NAME_RE.fullmatch(cleaned) else ""
+
+
+def detect_github_repo(app_root: Path) -> str:
+    """Detect `owner/repo` from local `.git/config` remote origin when running from a clone."""
+    git_cfg = app_root / ".git" / "config"
+    if not git_cfg.is_file():
+        return ""
+    try:
+        text = git_cfg.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        return ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith("url"):
+            _, _, val = stripped.partition("=")
+            repo = normalize_github_repo(val)
+            if repo:
+                return repo
+    return ""
+
+
+def resolve_update_repo(configured_repo: str = "", app_root: Path | None = None) -> str:
+    """Resolve effective update repo: user setting -> local git remote -> built-in default repo."""
+    explicit = normalize_github_repo(configured_repo)
+    if explicit:
+        return explicit
+    if app_root is not None:
+        detected = detect_github_repo(app_root)
+        if detected:
+            return detected
+    return DEFAULT_GITHUB_REPO
+
+
+def _pick_release_assets(assets: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, str]:
+    main_candidates: list[tuple[int, dict[str, Any]]] = []
+    sha_assets: dict[str, str] = {}
+    fallback_sha = ""
+
+    for asset in assets:
+        name = str(asset.get("name") or "")
+        url = str(asset.get("browser_download_url") or "")
+        if not name or not url:
+            continue
+        low = name.lower()
+        if low.endswith(".sha256") or low.endswith(".sha256.txt"):
+            sha_assets[low] = url
+            if not fallback_sha:
+                fallback_sha = url
+            continue
+        if low.endswith(".zip"):
+            score = 0 if ("win" in low or "portable" in low) else 1
+            main_candidates.append((score, asset))
+        elif low.endswith(".exe"):
+            main_candidates.append((2, asset))
+
+    if not main_candidates:
+        return None, ""
+    main_candidates.sort(key=lambda pair: pair[0])
+    chosen = main_candidates[0][1]
+    c_low = str(chosen.get("name") or "").lower()
+    sha_url = (
+        sha_assets.get(f"{c_low}.sha256")
+        or sha_assets.get(f"{c_low}.sha256.txt")
+        or fallback_sha
+    )
+    return chosen, sha_url
+
+
+def check_for_updates(
+    repo: str,
+    current_version: str = APP_VERSION,
+    *,
+    client: httpx.Client | None = None,
+) -> tuple[bool, ReleaseInfo | None, str]:
+    """Query GitHub Releases latest endpoint for `repo` and compare against `current_version`."""
+    cleaned = normalize_github_repo(repo)
+    if not cleaned:
+        return False, None, "尚未設定有效的 GitHub 儲存庫（格式：owner/repo）。"
+
+    api_url = f"https://api.github.com/repos/{cleaned}/releases/latest"
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": f"MusicToolBox/{current_version}",
+    }
+
+    owns_client = client is None
+    http = client or httpx.Client(timeout=15.0, follow_redirects=True)
+    try:
+        try:
+            resp = http.get(api_url, headers=headers)
+        except httpx.TimeoutException as exc:
+            raise RuntimeError("連線 GitHub 更新伺服器逾時，請稍後再試。") from exc
+        except httpx.RequestError as exc:
+            raise RuntimeError("無法連線至 GitHub 更新伺服器，請檢查網路連線。") from exc
+
+        if resp.status_code == 404:
+            return False, None, "找不到已發布的 GitHub Release 版本。"
+        if resp.status_code in (403, 429):
+            return False, None, "GitHub API 請求次數暫時受限，請稍後再試。"
+        resp.raise_for_status()
+        payload = resp.json()
+    finally:
+        if owns_client:
+            http.close()
+
+    tag_name = str(payload.get("tag_name") or "").strip()
+    remote_ver = tag_name.lstrip("vV") or str(payload.get("name") or "").strip()
+    assets = payload.get("assets") or []
+    asset, sha_url = _pick_release_assets(assets if isinstance(assets, list) else [])
+
+    info = ReleaseInfo(
+        version=remote_ver or tag_name or "0.0.0",
+        tag_name=tag_name or remote_ver,
+        title=str(payload.get("name") or tag_name or "新版本"),
+        body=str(payload.get("body") or "").strip(),
+        html_url=str(payload.get("html_url") or f"https://github.com/{cleaned}/releases"),
+        asset_name=str(asset.get("name") or "") if asset else "",
+        asset_url=str(asset.get("browser_download_url") or "") if asset else "",
+        asset_size=int(asset.get("size") or 0) if asset else 0,
+        sha256_url=sha_url,
+        published_at=str(payload.get("published_at") or ""),
+    )
+
+    if is_newer_version(info.version, current_version):
+        return True, info, f"發現新版本 v{info.version}"
+    return False, info, f"目前 v{current_version} 已是最新版本"
+
+
+def download_update_asset(
+    release: ReleaseInfo,
+    dest_dir: Path,
+    *,
+    progress_cb: Callable[[int, int | None], None] | None = None,
+    speed_cb: Callable[[float], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    client: httpx.Client | None = None,
+) -> Path:
+    """Download release package and verify SHA-256 checksum when `.sha256` asset is provided."""
+    if not release.asset_url or not release.asset_name:
+        raise ValueError("此版本未提供可自動下載的更新檔。")
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    final_path = dest_dir / Path(release.asset_name).name
+    fd, tmp_name = tempfile.mkstemp(prefix=".mtb_upd_", suffix=final_path.suffix, dir=dest_dir)
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+
+    owns_client = client is None
+    http = client or httpx.Client(timeout=30.0, follow_redirects=True)
+    tracker = SpeedTracker()
+    last_emit = [0.0]
+
+    try:
+        headers = {"User-Agent": f"MusicToolBox/{APP_VERSION}"}
+        with http.stream("GET", release.asset_url, headers=headers) as resp:
+            resp.raise_for_status()
+            total_hdr = resp.headers.get("Content-Length", "")
+            total_bytes = int(total_hdr) if total_hdr.isdigit() else (release.asset_size or None)
+            done = 0
+            hasher = hashlib.sha256()
+            with tmp_path.open("wb") as fh:
+                for chunk in resp.iter_bytes(chunk_size=65536):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise DownloadCancelledError("已取消下載更新")
+                    fh.write(chunk)
+                    hasher.update(chunk)
+                    done += len(chunk)
+                    now = time.monotonic()
+                    bps = tracker.update(done, now=now)
+                    if speed_cb and (now - last_emit[0] >= 0.12):
+                        speed_cb(bps)
+                    if progress_cb and (now - last_emit[0] >= 0.12 or (total_bytes and done >= total_bytes)):
+                        last_emit[0] = now
+                        progress_cb(done, total_bytes)
+
+        actual_sha = hasher.hexdigest().lower()
+        if release.sha256_url:
+            sha_resp = http.get(release.sha256_url, headers=headers)
+            sha_resp.raise_for_status()
+            m = _SHA256_RE.search(sha_resp.text)
+            if not m:
+                raise ValueError("無法解析 .sha256 校驗碼內容。")
+            expected_sha = m.group(1).lower()
+            if actual_sha != expected_sha:
+                raise ValueError(f"更新檔 SHA-256 校驗失敗（預期 {expected_sha[:12]}，實得 {actual_sha[:12]}）。")
+
+        os.replace(tmp_path, final_path)
+        return final_path
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+    finally:
+        if speed_cb:
+            speed_cb(0.0)
+        if owns_client:
+            http.close()
+
+
+def _ps_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def build_windows_restart_script(
+    staging_dir: Path,
+    app_root: Path,
+    pid: int,
+    relaunch_exe: Path,
+    relaunch_args: list[str] | None = None,
+    *,
+    preserve_names: tuple[str, ...] = ("settings.json", "tasks.json", "output", ".venv"),
+    cleanup_dir: Path | None = None,
+) -> str:
+    """Build a PowerShell script that waits for PID exit, atomically swaps updated files, and relaunches."""
+    preserve_array = ", ".join(_ps_quote(n.lower()) for n in preserve_names)
+    args_literal = ", ".join(_ps_quote(a) for a in (relaunch_args or []))
+    args_stmt = f"$psi.Arguments = (@({args_literal}) -join ' ')" if relaunch_args else ""
+    cleanup_literal = _ps_quote(str(cleanup_dir)) if cleanup_dir is not None else "''"
+    return "\n".join(
+        [
+            "$ErrorActionPreference = 'Stop'",
+            f"$targetPid = {int(pid)}",
+            f"$stageRoot = {_ps_quote(str(staging_dir))}",
+            f"$appRoot = {_ps_quote(str(app_root))}",
+            f"$relaunchExe = {_ps_quote(str(relaunch_exe))}",
+            f"$cleanupRoot = {cleanup_literal}",
+            f"$preserve = @({preserve_array})",
+            "function Invoke-WithRetry {",
+            "    param([scriptblock]$Action, [int]$Attempts = 6, [int]$DelayMs = 300)",
+            "    for ($try = 1; $try -le $Attempts; $try++) {",
+            "        try {",
+            "            & $Action",
+            "            return",
+            "        } catch {",
+            "            if ($try -ge $Attempts) { throw }",
+            "            Start-Sleep -Milliseconds $DelayMs",
+            "        }",
+            "    }",
+            "}",
+            "for ($i = 0; $i -lt 80; $i++) {",
+            "    if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }",
+            "    Start-Sleep -Milliseconds 250",
+            "}",
+            "Start-Sleep -Milliseconds 350",
+            "Get-ChildItem -LiteralPath $stageRoot -Force | ForEach-Object {",
+            "    if ($preserve -contains $_.Name.ToLower()) { return }",
+            "    $dest = Join-Path $appRoot $_.Name",
+            "    $srcItem = $_.FullName",
+            "    if ($_.PSIsContainer) {",
+            "        if (Test-Path -LiteralPath $dest) {",
+            "            $backup = \"$dest.__mtb_old\"",
+            "            if (Test-Path -LiteralPath $backup) {",
+            "                Remove-Item -LiteralPath $backup -Recurse -Force",
+            "            }",
+            "            Invoke-WithRetry { Move-Item -LiteralPath $dest -Destination $backup -Force }",
+            "            try {",
+            "                Copy-Item -LiteralPath $srcItem -Destination $dest -Recurse -Force",
+            "                Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue",
+            "            } catch {",
+            "                if (-not (Test-Path -LiteralPath $dest) -and (Test-Path -LiteralPath $backup)) {",
+            "                    Move-Item -LiteralPath $backup -Destination $dest -Force -ErrorAction SilentlyContinue",
+            "                }",
+            "                throw",
+            "            }",
+            "        } else {",
+            "            Copy-Item -LiteralPath $srcItem -Destination $dest -Recurse -Force",
+            "        }",
+            "    } else {",
+            "        Invoke-WithRetry { Copy-Item -LiteralPath $srcItem -Destination $dest -Force }",
+            "    }",
+            "}",
+            "$psi = New-Object System.Diagnostics.ProcessStartInfo",
+            "$psi.FileName = $relaunchExe",
+            "$psi.WorkingDirectory = $appRoot",
+            "$psi.UseShellExecute = $false",
+            "$psi.CreateNoWindow = $true",
+            args_stmt,
+            "[System.Diagnostics.Process]::Start($psi) | Out-Null",
+            "if ($cleanupRoot -and (Test-Path -LiteralPath $cleanupRoot)) {",
+            "    Remove-Item -LiteralPath $cleanupRoot -Recurse -Force -ErrorAction SilentlyContinue",
+            "} else {",
+            "    Remove-Item -LiteralPath $stageRoot -Recurse -Force -ErrorAction SilentlyContinue",
+            "}",
+        ]
+    )
+
+
+def _locate_payload_root(extract_root: Path, *, frozen_mode: bool) -> Path:
+    if frozen_mode:
+        exe_hits = list(extract_root.rglob("MusicToolBox.exe"))
+        if exe_hits:
+            return exe_hits[0].parent
+    else:
+        src_hits = list(extract_root.rglob("music_toolbox"))
+        for hit in src_hits:
+            if hit.is_dir() and hit.parent.name == "src":
+                return hit.parent.parent
+
+    entries = [p for p in extract_root.iterdir() if not p.name.startswith("__MACOSX")]
+    if len(entries) == 1 and entries[0].is_dir():
+        return entries[0]
+    return extract_root
+
+
+def install_update_and_restart(
+    package_path: Path,
+    *,
+    app_root: Path,
+    is_frozen: bool | None = None,
+    launch_helper: bool = True,
+) -> Path:
+    """Stage downloaded update archive, generate restart helper script, and optionally launch updater."""
+    if not package_path.is_file():
+        raise FileNotFoundError(f"找不到更新套件: {package_path}")
+
+    frozen_flag = bool(getattr(sys, "frozen", False)) if is_frozen is None else bool(is_frozen)
+    staging_parent = Path(tempfile.mkdtemp(prefix="mtb_update_"))
+    extract_dir = staging_parent / "extract"
+    extract_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        low = package_path.suffix.lower()
+        if low == ".zip":
+            base_resolved = extract_dir.resolve()
+            with zipfile.ZipFile(package_path, "r") as zf:
+                for member in zf.infolist():
+                    target = (extract_dir / member.filename).resolve()
+                    if base_resolved not in target.parents and target != base_resolved:
+                        raise ValueError(f"不安全的壓縮檔路徑: {member.filename}")
+                zf.extractall(extract_dir)
+            payload_root = _locate_payload_root(extract_dir, frozen_mode=frozen_flag)
+            if not frozen_flag:
+                has_src = (payload_root / "src" / "music_toolbox").is_dir()
+                has_exe = (payload_root / "MusicToolBox.exe").is_file()
+                if has_exe and not has_src:
+                    raise ValueError(
+                        "偵測到免安裝執行檔封包，無法直接覆寫原始碼開發目錄；請改用 git pull 更新，或前往 GitHub Releases 下載可攜版。"
+                    )
+        elif low == ".exe":
+            if not frozen_flag:
+                raise ValueError("目前為原始碼開發模式，請前往 GitHub Releases 下載可攜版或使用 git pull 更新。")
+            payload_root = extract_dir / "payload"
+            payload_root.mkdir(parents=True, exist_ok=True)
+            dest_exe = payload_root / "MusicToolBox.exe"
+            dest_exe.write_bytes(package_path.read_bytes())
+        else:
+            raise ValueError(f"不支援的更新套件格式: {low}")
+
+        if frozen_flag:
+            relaunch_exe = Path(sys.executable) if getattr(sys, "frozen", False) else (app_root / "MusicToolBox.exe")
+            relaunch_args: list[str] = []
+        else:
+            venv_pythonw = app_root / ".venv" / "Scripts" / "pythonw.exe"
+            relaunch_exe = venv_pythonw if venv_pythonw.is_file() else Path(sys.executable)
+            relaunch_args = ["-m", "music_toolbox.app"]
+
+        script_text = build_windows_restart_script(
+            payload_root,
+            app_root,
+            os.getpid(),
+            relaunch_exe,
+            relaunch_args,
+            cleanup_dir=staging_parent,
+        )
+        script_path = staging_parent / "mtb_apply_update.ps1"
+        script_path.write_text(script_text, encoding="utf-8-sig")
+
+        if launch_helper and sys.platform == "win32":
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+            subprocess.Popen(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script_path)],
+                creationflags=creation_flags,
+                close_fds=True,
+            )
+        return script_path
+    except Exception:
+        shutil.rmtree(staging_parent, ignore_errors=True)
+        raise

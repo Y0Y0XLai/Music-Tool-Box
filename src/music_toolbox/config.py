@@ -1,0 +1,260 @@
+"""Settings persistence for Music Tool Box."""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+from .models import AppSettings, CloseBehavior, FileConflictPolicy, LyricsStyle
+from .updater import normalize_github_repo
+
+VALID_THEME_PRESETS = ("default", "oled", "graphite", "midnight_blue", "nord", "warm_light")
+_HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+
+
+def get_app_root() -> Path:
+    """Return the portable application root directory (exe folder when frozen, repo root otherwise)."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[2]
+
+
+def get_resource_path(rel_path: str) -> Path:
+    """Resolve a bundled read-only resource path for both frozen and source runs."""
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return Path(sys._MEIPASS) / rel_path
+    return get_app_root() / rel_path
+
+
+PROJECT_ROOT = get_app_root()
+DEFAULT_SETTINGS_PATH = PROJECT_ROOT / "settings.json"
+
+
+def _parse_lyrics_style(raw: Any) -> LyricsStyle:
+    if isinstance(raw, LyricsStyle):
+        return raw
+    if isinstance(raw, str):
+        for style in LyricsStyle:
+            if style.value == raw or style.name == raw:
+                return style
+    return LyricsStyle.ENHANCED_LRC
+
+
+def _parse_theme_mode(raw: Any) -> str:
+    if isinstance(raw, str) and raw in ("system", "light", "dark"):
+        return raw
+    return "system"
+
+
+def _parse_theme_preset(raw: Any) -> str:
+    if isinstance(raw, str) and raw in VALID_THEME_PRESETS:
+        return raw
+    return "default"
+
+
+def _parse_accent_color(raw: Any) -> str:
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if _HEX_COLOR_RE.fullmatch(cleaned):
+            return cleaned.upper()
+    return ""
+
+
+def _parse_conflict_policy(raw: Any) -> FileConflictPolicy:
+    if isinstance(raw, FileConflictPolicy):
+        return raw
+    if isinstance(raw, str):
+        for pol in FileConflictPolicy:
+            if pol.value == raw or pol.name == raw:
+                return pol
+    return FileConflictPolicy.OVERWRITE
+
+
+def _parse_close_behavior(raw: Any) -> CloseBehavior:
+    if isinstance(raw, CloseBehavior):
+        return raw
+    if isinstance(raw, str):
+        for cb in CloseBehavior:
+            if cb.value == raw or cb.name == raw:
+                return cb
+    return CloseBehavior.ASK
+
+
+def _parse_filename_template(raw: Any) -> str:
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return "{artist} - {title}"
+
+
+def _parse_ui_font_size(raw: Any) -> int:
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return 12
+    return 14 if val == 14 else 12
+
+
+def _parse_int_clamped(raw: Any, default: int, *, low: int, high: int) -> int:
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(high, val))
+
+
+def _parse_search_history(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip()
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        out.append(cleaned)
+        if len(out) >= 10:
+            break
+    return out
+
+
+def settings_to_dict(settings: AppSettings, *, app_root: Path | None = None) -> dict[str, Any]:
+    """Serialize AppSettings into JSON-compatible primitives."""
+    close_behavior = _parse_close_behavior(settings.close_behavior)
+    if close_behavior == CloseBehavior.ASK and settings.minimize_to_tray:
+        close_behavior = CloseBehavior.MINIMIZE_TO_TRAY
+
+    out_dir_str = settings.output_dir
+    if app_root is not None and out_dir_str:
+        try:
+            if Path(out_dir_str).resolve() == (app_root / "output").resolve():
+                out_dir_str = "output"
+        except Exception:
+            pass
+
+    return {
+        "output_dir": out_dir_str,
+        "strict_24bit_only": bool(settings.strict_24bit_only),
+        "lyrics_style": settings.lyrics_style.value,
+        "lrc_ms_digits": 2 if settings.lrc_ms_digits == 2 else 3,
+        "gd_min_interval_sec": max(0.2, float(settings.gd_min_interval_sec)),
+        "local_overwrite_in_place": bool(settings.local_overwrite_in_place),
+        "preserve_original_cover": bool(settings.preserve_original_cover),
+        "theme_mode": _parse_theme_mode(settings.theme_mode),
+        "adaptive_accent": bool(settings.adaptive_accent),
+        "theme_preset": _parse_theme_preset(settings.theme_preset),
+        "accent_color": _parse_accent_color(settings.accent_color),
+        "file_conflict_policy": _parse_conflict_policy(settings.file_conflict_policy).value,
+        "close_behavior": close_behavior.value,
+        "minimize_to_tray": close_behavior == CloseBehavior.MINIMIZE_TO_TRAY,
+        "notify_on_complete": bool(settings.notify_on_complete),
+        "sidebar_visible": bool(settings.sidebar_visible),
+        "export_sidecar_lrc": bool(settings.export_sidecar_lrc),
+        "filename_template": _parse_filename_template(settings.filename_template),
+        "auto_open_output_on_complete": bool(settings.auto_open_output_on_complete),
+        "ui_font_size": _parse_ui_font_size(settings.ui_font_size),
+        "window_width": _parse_int_clamped(settings.window_width, 1280, low=960, high=7680),
+        "window_height": _parse_int_clamped(settings.window_height, 820, low=640, high=4320),
+        "window_maximized": bool(settings.window_maximized),
+        "inspector_width": _parse_int_clamped(settings.inspector_width, 520, low=420, high=1200),
+        "search_history": _parse_search_history(settings.search_history),
+        "github_repo": normalize_github_repo(settings.github_repo),
+        "check_update_on_startup": bool(settings.check_update_on_startup),
+        "skipped_update_version": str(settings.skipped_update_version or "").strip(),
+    }
+
+
+def load_settings(path: Path | None = None) -> AppSettings:
+    """Load AppSettings from disk, falling back cleanly on missing or malformed fields."""
+    root = get_app_root()
+    target = path or (root / "settings.json")
+    base_dir = target.parent if path is not None else root
+    defaults = AppSettings(output_dir=str(base_dir / "output"))
+    if not target.is_file():
+        return defaults
+
+    try:
+        raw_text = target.read_text(encoding="utf-8")
+        data = json.loads(raw_text)
+    except Exception:
+        return defaults
+
+    if not isinstance(data, dict):
+        return defaults
+
+    raw_output_dir = data.get("output_dir")
+    if not isinstance(raw_output_dir, str) or not raw_output_dir.strip():
+        output_dir = defaults.output_dir
+    else:
+        cleaned_out = raw_output_dir.strip()
+        out_path = Path(cleaned_out)
+        output_dir = str((base_dir / out_path).resolve()) if not out_path.is_absolute() else cleaned_out
+
+    def _bool_field(key: str, default: bool) -> bool:
+        val = data.get(key)
+        return val if isinstance(val, bool) else default
+
+    lrc_ms_digits = data.get("lrc_ms_digits")
+    if lrc_ms_digits not in (2, 3):
+        lrc_ms_digits = defaults.lrc_ms_digits
+
+    gd_interval = data.get("gd_min_interval_sec")
+    try:
+        gd_interval_val = max(0.2, float(gd_interval)) if gd_interval is not None else defaults.gd_min_interval_sec
+    except (TypeError, ValueError):
+        gd_interval_val = defaults.gd_min_interval_sec
+
+    skipped_ver = data.get("skipped_update_version")
+    skipped_ver_str = skipped_ver.strip() if isinstance(skipped_ver, str) else ""
+
+    if "close_behavior" in data:
+        close_behavior = _parse_close_behavior(data.get("close_behavior"))
+    elif _bool_field("minimize_to_tray", False):
+        close_behavior = CloseBehavior.MINIMIZE_TO_TRAY
+    else:
+        close_behavior = CloseBehavior.ASK
+
+    return AppSettings(
+        output_dir=output_dir,
+        strict_24bit_only=_bool_field("strict_24bit_only", defaults.strict_24bit_only),
+        lyrics_style=_parse_lyrics_style(data.get("lyrics_style")),
+        lrc_ms_digits=lrc_ms_digits,
+        gd_min_interval_sec=gd_interval_val,
+        local_overwrite_in_place=_bool_field("local_overwrite_in_place", defaults.local_overwrite_in_place),
+        preserve_original_cover=_bool_field("preserve_original_cover", defaults.preserve_original_cover),
+        theme_mode=_parse_theme_mode(data.get("theme_mode")),
+        adaptive_accent=_bool_field("adaptive_accent", defaults.adaptive_accent),
+        theme_preset=_parse_theme_preset(data.get("theme_preset")),
+        accent_color=_parse_accent_color(data.get("accent_color")),
+        file_conflict_policy=_parse_conflict_policy(data.get("file_conflict_policy")),
+        close_behavior=close_behavior,
+        minimize_to_tray=(close_behavior == CloseBehavior.MINIMIZE_TO_TRAY),
+        notify_on_complete=_bool_field("notify_on_complete", defaults.notify_on_complete),
+        sidebar_visible=_bool_field("sidebar_visible", defaults.sidebar_visible),
+        export_sidecar_lrc=_bool_field("export_sidecar_lrc", defaults.export_sidecar_lrc),
+        filename_template=_parse_filename_template(data.get("filename_template")),
+        auto_open_output_on_complete=_bool_field("auto_open_output_on_complete", defaults.auto_open_output_on_complete),
+        ui_font_size=_parse_ui_font_size(data.get("ui_font_size")),
+        window_width=_parse_int_clamped(data.get("window_width"), defaults.window_width, low=960, high=7680),
+        window_height=_parse_int_clamped(data.get("window_height"), defaults.window_height, low=640, high=4320),
+        window_maximized=_bool_field("window_maximized", defaults.window_maximized),
+        inspector_width=_parse_int_clamped(data.get("inspector_width"), defaults.inspector_width, low=420, high=1200),
+        search_history=_parse_search_history(data.get("search_history")),
+        github_repo=normalize_github_repo(data.get("github_repo")),
+        check_update_on_startup=_bool_field("check_update_on_startup", defaults.check_update_on_startup),
+        skipped_update_version=skipped_ver_str,
+    )
+
+
+def save_settings(settings: AppSettings, path: Path | None = None) -> Path:
+    """Persist AppSettings as UTF-8 JSON."""
+    target = path or (get_app_root() / "settings.json")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(settings_to_dict(settings, app_root=target.parent), ensure_ascii=False, indent=2) + "\n"
+    target.write_text(payload, encoding="utf-8")
+    return target

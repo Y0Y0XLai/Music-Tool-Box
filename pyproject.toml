@@ -1,0 +1,45 @@
+[project]
+name = "music-toolbox"
+version = "0.1.0"
+description = "Desktop music downloader and metadata/cover/verbatim-lyrics embedder powered by GD Studio API and LDDC."
+readme = "README.md"
+license = { text = "GPL-3.0-only" }
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "PySide6-Essentials>=6.8.0",
+    "LDDC @ git+https://github.com/chenmozhijin/LDDC.git@84631e8cd011fcc3f71ca0ae017e2c9758958ffc",
+    "httpx[brotli,http2]>=0.27",
+    "mutagen>=1.47",
+    "Pillow>=11.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+build = [
+    "pyinstaller>=6.10",
+]
+
+[project.scripts]
+music-toolbox = "music_toolbox.app:main"
+
+[project.urls]
+Homepage = "https://github.com/Y0Y0XLai/Music-Tool-Box"
+Repository = "https://github.com/Y0Y0XLai/Music-Tool-Box"
+Issues = "https://github.com/Y0Y0XLai/Music-Tool-Box/issues"
+Changelog = "https://github.com/Y0Y0XLai/Music-Tool-Box/blob/main/CHANGELOG.md"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/music_toolbox"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

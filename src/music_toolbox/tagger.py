@@ -1,0 +1,479 @@
+"""Atomic audio container metadata, cover art, and lyrics embedding."""
+
+from __future__ import annotations
+
+import base64
+import os
+import re
+import shutil
+import tempfile
+import unicodedata
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+
+from mutagen import File as MutagenFile
+from mutagen.flac import FLAC, Picture
+from mutagen.id3 import APIC, TALB, TDRC, TIT2, TPE1, TPE2, TRCK, USLT
+from mutagen.mp3 import MP3
+from mutagen.mp4 import MP4, MP4Cover
+from mutagen.oggopus import OggOpus
+from mutagen.oggvorbis import OggVorbis
+from mutagen.wave import WAVE
+from PIL import Image
+
+from .models import CoverArt
+
+_INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def sanitize_filename(name: str) -> str:
+    """Replace Windows-illegal filename characters cleanly."""
+    cleaned = _INVALID_FILENAME_CHARS_RE.sub("_", name).strip(" .")
+    return cleaned or "untitled"
+
+
+def _to_rgb_image(img: Image.Image) -> Image.Image:
+    """Convert any image mode (including RGBA/LA/PA transparency) cleanly to RGB over white."""
+    if img.mode == "RGB":
+        return img
+    if img.mode == "P" and "transparency" in img.info:
+        img = img.convert("RGBA")
+    if "A" in img.mode:
+        rgba = img.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.getchannel("A"))
+        return bg
+    return img.convert("RGB")
+
+
+def prepare_cover_bytes(
+    raw_bytes: bytes,
+    mime: str | None = None,
+    max_dim: int = 2048,
+    max_bytes: int = 1_500_000,
+    preserve_original: bool = False,
+) -> tuple[bytes, str, int, int]:
+    """Validate cover image; resize/compress unless preserve_original is True."""
+    with Image.open(BytesIO(raw_bytes)) as img:
+        img.load()
+        width, height = img.size
+        src_fmt = (img.format or "").upper()
+        if preserve_original:
+            raw_mime = {
+                "JPEG": "image/jpeg",
+                "JPG": "image/jpeg",
+                "PNG": "image/png",
+                "WEBP": "image/webp",
+                "GIF": "image/gif",
+            }.get(src_fmt, mime or "image/jpeg")
+            return raw_bytes, raw_mime, width, height
+
+        needs_resize = max(width, height) > max_dim
+        needs_convert = src_fmt not in ("JPEG", "JPG", "PNG")
+        needs_shrink = len(raw_bytes) > max_bytes
+
+        if not needs_resize and not needs_convert and not needs_shrink:
+            out_mime = "image/png" if src_fmt == "PNG" else "image/jpeg"
+            return raw_bytes, out_mime, width, height
+
+        working = img.copy()
+        if needs_resize:
+            working.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+        new_w, new_h = working.size
+
+        if src_fmt == "PNG" and not needs_convert:
+            png_buf = BytesIO()
+            working.save(png_buf, format="PNG", optimize=True)
+            png_bytes = png_buf.getvalue()
+            if len(png_bytes) <= max_bytes:
+                return png_bytes, "image/png", new_w, new_h
+
+        rgb_img = _to_rgb_image(working)
+        best_bytes = b""
+        best_size = rgb_img.size
+
+        for dim_cap in (None, 1400, 1000):
+            candidate = rgb_img
+            if dim_cap is not None and max(candidate.size) > dim_cap:
+                candidate = rgb_img.copy()
+                candidate.thumbnail((dim_cap, dim_cap), Image.Resampling.LANCZOS)
+            for quality in (92, 85, 78, 70):
+                jpg_buf = BytesIO()
+                candidate.save(jpg_buf, format="JPEG", quality=quality, optimize=True)
+                data = jpg_buf.getvalue()
+                best_bytes = data
+                best_size = candidate.size
+                if len(data) <= max_bytes:
+                    return data, "image/jpeg", best_size[0], best_size[1]
+
+        return best_bytes, "image/jpeg", best_size[0], best_size[1]
+
+
+def load_cover_from_file(path: Path) -> CoverArt:
+    """Load and normalize a user-selected local image file as CoverArt."""
+    raw = path.read_bytes()
+    data, mime, w, h = prepare_cover_bytes(raw)
+    return CoverArt(data=data, mime=mime, width=w, height=h, source_url=str(path))
+
+
+def _set_vorbis_field(tags: Any, key: str, value: str) -> None:
+    if value:
+        tags[key] = [value]
+    elif key in tags:
+        del tags[key]
+
+
+def _make_flac_picture(cover: CoverArt, preserve_original: bool = False) -> Picture:
+    pic_bytes, mime, width, height = prepare_cover_bytes(
+        cover.data,
+        cover.mime,
+        preserve_original=preserve_original,
+    )
+    depth = 24
+    if mime == "image/png":
+        with Image.open(BytesIO(pic_bytes)) as pic_img:
+            if pic_img.mode in ("RGBA", "LA"):
+                depth = 32
+    pic = Picture()
+    pic.type = 3  # Front cover
+    pic.mime = mime
+    pic.desc = "Cover"
+    pic.width = width
+    pic.height = height
+    pic.depth = depth
+    pic.data = pic_bytes
+    return pic
+
+
+def _flac_metadata_bytes(path: Path) -> int:
+    """Return total FLAC header + metadata block bytes before the first audio frame."""
+    with path.open("rb") as fh:
+        if fh.read(4) != b"fLaC":
+            return 0
+        pos = 4
+        while True:
+            hdr = fh.read(4)
+            if len(hdr) < 4:
+                return pos
+            is_last = bool(hdr[0] & 0x80)
+            blen = int.from_bytes(hdr[1:4], "big")
+            pos += 4 + blen
+            if is_last:
+                return pos
+            fh.seek(blen, os.SEEK_CUR)
+
+
+def _parse_leading_int(raw: str) -> int | None:
+    m = re.match(r"^\s*(\d+)", raw or "")
+    return int(m.group(1)) if m else None
+
+
+def _apply_id3_tags(
+    tags: Any,
+    *,
+    title: str,
+    artist: str,
+    album: str,
+    lyrics: str,
+    cover: CoverArt | None,
+    track_number: str = "",
+    year: str = "",
+    album_artist: str = "",
+    preserve_original_cover: bool = False,
+) -> None:
+    for frame_id in ("TIT2", "TPE1", "TALB", "TRCK", "TDRC", "TYER", "TPE2", "USLT", "SYLT", "APIC"):
+        tags.delall(frame_id)
+    if title:
+        tags.add(TIT2(encoding=3, text=[title]))
+    if artist:
+        tags.add(TPE1(encoding=3, text=[artist]))
+    if album:
+        tags.add(TALB(encoding=3, text=[album]))
+    if track_number:
+        tags.add(TRCK(encoding=3, text=[track_number]))
+    if year:
+        tags.add(TDRC(encoding=3, text=[year]))
+    if album_artist:
+        tags.add(TPE2(encoding=3, text=[album_artist]))
+    if lyrics:
+        tags.add(USLT(encoding=3, lang="eng", desc="", text=lyrics))
+    if cover is not None:
+        pic_bytes, mime, _, _ = prepare_cover_bytes(
+            cover.data,
+            cover.mime,
+            preserve_original=preserve_original_cover,
+        )
+        tags.add(APIC(encoding=3, mime=mime, type=3, desc="Cover", data=pic_bytes))
+
+
+def _embed_into_path(
+    path: Path,
+    *,
+    title: str,
+    artist: str,
+    album: str,
+    lyrics: str,
+    cover: CoverArt | None,
+    track_number: str = "",
+    year: str = "",
+    album_artist: str = "",
+    preserve_original_cover: bool = False,
+) -> None:
+    ext = path.suffix.lower()
+
+    if ext == ".flac":
+        audio = FLAC(path)
+        if audio.tags is None:
+            audio.add_tags()
+        assert audio.tags is not None
+        if "UNSYNCEDLYRICS" in audio.tags:
+            del audio.tags["UNSYNCEDLYRICS"]
+        _set_vorbis_field(audio.tags, "TITLE", title)
+        _set_vorbis_field(audio.tags, "ARTIST", artist)
+        _set_vorbis_field(audio.tags, "ALBUM", album)
+        _set_vorbis_field(audio.tags, "TRACKNUMBER", track_number)
+        _set_vorbis_field(audio.tags, "DATE", year)
+        _set_vorbis_field(audio.tags, "ALBUMARTIST", album_artist)
+        _set_vorbis_field(audio.tags, "LYRICS", lyrics)
+        audio.clear_pictures()
+        if cover is not None:
+            audio.add_picture(_make_flac_picture(cover, preserve_original=preserve_original_cover))
+        audio.save()
+        return
+
+    if ext == ".mp3":
+        audio = MP3(path)
+        if audio.tags is None:
+            audio.add_tags()
+        assert audio.tags is not None
+        _apply_id3_tags(
+            audio.tags,
+            title=title,
+            artist=artist,
+            album=album,
+            lyrics=lyrics,
+            cover=cover,
+            track_number=track_number,
+            year=year,
+            album_artist=album_artist,
+            preserve_original_cover=preserve_original_cover,
+        )
+        audio.save(v2_version=4)
+        return
+
+    if ext in (".m4a", ".mp4", ".aac"):
+        audio = MP4(path)
+        if audio.tags is None:
+            audio.add_tags()
+        assert audio.tags is not None
+        for key, val in (
+            ("\xa9nam", title),
+            ("\xa9ART", artist),
+            ("\xa9alb", album),
+            ("\xa9day", year),
+            ("aART", album_artist),
+            ("\xa9lyr", lyrics),
+        ):
+            if val:
+                audio.tags[key] = [val]
+            elif key in audio.tags:
+                del audio.tags[key]
+        tr_int = _parse_leading_int(track_number)
+        if tr_int and tr_int > 0:
+            audio.tags["trkn"] = [(tr_int, 0)]
+        elif "trkn" in audio.tags:
+            del audio.tags["trkn"]
+        if cover is not None:
+            pic_bytes, mime, _, _ = prepare_cover_bytes(
+                cover.data,
+                cover.mime,
+                preserve_original=preserve_original_cover,
+            )
+            if mime not in ("image/jpeg", "image/png"):
+                pic_bytes, mime, _, _ = prepare_cover_bytes(cover.data, cover.mime, preserve_original=False)
+            fmt = MP4Cover.FORMAT_PNG if mime == "image/png" else MP4Cover.FORMAT_JPEG
+            audio.tags["covr"] = [MP4Cover(pic_bytes, imageformat=fmt)]
+        elif "covr" in audio.tags:
+            del audio.tags["covr"]
+        audio.save()
+        return
+
+    if ext == ".wav":
+        audio = WAVE(path)
+        if audio.tags is None:
+            audio.add_tags()
+        assert audio.tags is not None
+        _apply_id3_tags(
+            audio.tags,
+            title=title,
+            artist=artist,
+            album=album,
+            lyrics=lyrics,
+            cover=cover,
+            track_number=track_number,
+            year=year,
+            album_artist=album_artist,
+            preserve_original_cover=preserve_original_cover,
+        )
+        audio.save()
+        return
+
+    if ext in (".ogg", ".opus"):
+        audio = OggOpus(path) if ext == ".opus" else OggVorbis(path)
+        if audio.tags is None:
+            audio.add_tags()
+        assert audio.tags is not None
+        for stale in ("UNSYNCEDLYRICS", "METADATA_BLOCK_PICTURE"):
+            if stale in audio.tags:
+                del audio.tags[stale]
+        _set_vorbis_field(audio.tags, "TITLE", title)
+        _set_vorbis_field(audio.tags, "ARTIST", artist)
+        _set_vorbis_field(audio.tags, "ALBUM", album)
+        _set_vorbis_field(audio.tags, "TRACKNUMBER", track_number)
+        _set_vorbis_field(audio.tags, "DATE", year)
+        _set_vorbis_field(audio.tags, "ALBUMARTIST", album_artist)
+        _set_vorbis_field(audio.tags, "LYRICS", lyrics)
+        if cover is not None:
+            pic = _make_flac_picture(cover, preserve_original=preserve_original_cover)
+            audio.tags["METADATA_BLOCK_PICTURE"] = [base64.b64encode(pic.write()).decode("ascii")]
+        audio.save()
+        return
+
+    raise ValueError(f"不支援內嵌標籤的音訊格式: {ext or '未知'}")
+
+
+def verify_embedded_file(path: Path) -> dict[str, Any]:
+    """Re-read an embedded audio file via mutagen and summarize embedded metadata/cover/lyrics."""
+    audio = MutagenFile(path)
+    if audio is None:
+        raise ValueError(f"無法驗證輸出音訊檔: {path.name}")
+
+    ext = path.suffix.lower()
+    tags = getattr(audio, "tags", None)
+    info = getattr(audio, "info", None)
+
+    summary: dict[str, Any] = {
+        "title": "",
+        "artist": "",
+        "album": "",
+        "track_number": "",
+        "year": "",
+        "album_artist": "",
+        "lyrics": "",
+        "has_cover": False,
+        "cover_bytes": 0,
+        "sample_rate_hz": getattr(info, "sample_rate", None),
+        "bits_per_sample": getattr(info, "bits_per_sample", None),
+        "duration_sec": round(float(getattr(info, "length", 0.0)), 2) if getattr(info, "length", None) else None,
+    }
+
+    if ext == ".flac" and isinstance(audio, FLAC):
+        summary["title"] = (audio.get("TITLE") or [""])[0]
+        summary["artist"] = (audio.get("ARTIST") or [""])[0]
+        summary["album"] = (audio.get("ALBUM") or [""])[0]
+        summary["track_number"] = (audio.get("TRACKNUMBER") or [""])[0]
+        summary["year"] = (audio.get("DATE") or [""])[0]
+        summary["album_artist"] = (audio.get("ALBUMARTIST") or [""])[0]
+        summary["lyrics"] = (audio.get("LYRICS") or [""])[0]
+        if audio.pictures:
+            summary["has_cover"] = True
+            summary["cover_bytes"] = len(audio.pictures[0].data)
+    elif ext in (".mp3", ".wav") and tags is not None:
+        summary["title"] = str(tags["TIT2"].text[0]) if "TIT2" in tags and tags["TIT2"].text else ""
+        summary["artist"] = str(tags["TPE1"].text[0]) if "TPE1" in tags and tags["TPE1"].text else ""
+        summary["album"] = str(tags["TALB"].text[0]) if "TALB" in tags and tags["TALB"].text else ""
+        summary["track_number"] = str(tags["TRCK"].text[0]) if "TRCK" in tags and tags["TRCK"].text else ""
+        summary["year"] = str(tags["TDRC"].text[0]) if "TDRC" in tags and tags["TDRC"].text else ""
+        summary["album_artist"] = str(tags["TPE2"].text[0]) if "TPE2" in tags and tags["TPE2"].text else ""
+        uslts = tags.getall("USLT") if hasattr(tags, "getall") else []
+        summary["lyrics"] = str(uslts[0].text) if uslts else ""
+        apics = tags.getall("APIC") if hasattr(tags, "getall") else []
+        if apics:
+            summary["has_cover"] = True
+            summary["cover_bytes"] = len(apics[0].data)
+    elif ext in (".m4a", ".mp4", ".aac") and tags is not None:
+        summary["title"] = str((tags.get("\xa9nam") or [""])[0])
+        summary["artist"] = str((tags.get("\xa9ART") or [""])[0])
+        summary["album"] = str((tags.get("\xa9alb") or [""])[0])
+        trkn = tags.get("trkn") or []
+        if trkn and isinstance(trkn[0], tuple) and trkn[0]:
+            summary["track_number"] = str(trkn[0][0])
+        summary["year"] = str((tags.get("\xa9day") or [""])[0])
+        summary["album_artist"] = str((tags.get("aART") or [""])[0])
+        summary["lyrics"] = str((tags.get("\xa9lyr") or [""])[0])
+        covrs = tags.get("covr") or []
+        if covrs:
+            summary["has_cover"] = True
+            summary["cover_bytes"] = len(bytes(covrs[0]))
+    elif ext in (".ogg", ".opus") and tags is not None:
+        summary["title"] = str((tags.get("TITLE") or [""])[0])
+        summary["artist"] = str((tags.get("ARTIST") or [""])[0])
+        summary["album"] = str((tags.get("ALBUM") or [""])[0])
+        summary["track_number"] = str((tags.get("TRACKNUMBER") or [""])[0])
+        summary["year"] = str((tags.get("DATE") or [""])[0])
+        summary["album_artist"] = str((tags.get("ALBUMARTIST") or [""])[0])
+        summary["lyrics"] = str((tags.get("LYRICS") or [""])[0])
+        pics = tags.get("METADATA_BLOCK_PICTURE") or []
+        if pics:
+            summary["has_cover"] = True
+            summary["cover_bytes"] = len(base64.b64decode(pics[0]))
+
+    return summary
+
+
+def embed_all_metadata(
+    src_audio_path: Path,
+    dest_audio_path: Path,
+    *,
+    title: str,
+    artist: str,
+    album: str,
+    lyrics: str,
+    cover: CoverArt | None,
+    track_number: str = "",
+    year: str = "",
+    album_artist: str = "",
+    preserve_original_cover: bool = False,
+) -> Path:
+    """Atomically write title, artist, album, optional advanced tags, cover art, and lyrics into one output file."""
+    if not src_audio_path.is_file():
+        raise FileNotFoundError(f"找不到來源音訊檔: {src_audio_path}")
+
+    dest_audio_path.parent.mkdir(parents=True, exist_ok=True)
+    suffix = dest_audio_path.suffix or src_audio_path.suffix
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".mtb_tmp_",
+        suffix=suffix,
+        dir=dest_audio_path.parent,
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+
+    try:
+        shutil.copyfile(src_audio_path, tmp_path)
+        _embed_into_path(
+            tmp_path,
+            title=unicodedata.normalize("NFC", title).strip(),
+            artist=unicodedata.normalize("NFC", artist).strip(),
+            album=unicodedata.normalize("NFC", album).strip(),
+            lyrics=lyrics,
+            cover=cover,
+            track_number=unicodedata.normalize("NFC", track_number).strip(),
+            year=unicodedata.normalize("NFC", year).strip(),
+            album_artist=unicodedata.normalize("NFC", album_artist).strip(),
+            preserve_original_cover=preserve_original_cover,
+        )
+        verify_embedded_file(tmp_path)
+        if not preserve_original_cover and tmp_path.suffix.lower() == ".flac":
+            meta_bytes = _flac_metadata_bytes(tmp_path)
+            if meta_bytes >= 3_800_000:
+                raise ValueError(
+                    f"FLAC 中繼資料過大 ({meta_bytes} bytes)，超出播放器相容上限，已中止覆寫"
+                )
+        os.replace(tmp_path, dest_audio_path)
+        return dest_audio_path
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
