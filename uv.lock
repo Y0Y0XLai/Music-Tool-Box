@@ -285,7 +285,7 @@ wheels = [
 
 [[package]]
 name = "music-toolbox"
-version = "0.2.2"
+version = "0.2.3"
 source = { editable = "." }
 dependencies = [
     { name = "httpx", extra = ["brotli", "http2"] },

@@ -16,9 +16,17 @@ from PIL import Image
 
 from .audio_probe import probe_remote_audio
 from .matcher import score_gd_candidate
-from .models import GD_SOURCE_CATALOG, CoverArt, DownloadCancelledError, GDTrack, normalize_gd_source_id
+from .models import (
+    GD_SOURCE_CATALOG,
+    GD_VALID_BRS,
+    CoverArt,
+    DownloadCancelledError,
+    GDTrack,
+    normalize_gd_source_id,
+)
 
 GD_API_URL = "https://music-api.gdstudio.xyz/api.php"
+_DEAD_URL_STATUS_CODES = (403, 404, 410)
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -105,6 +113,7 @@ class GDClient:
         self,
         min_interval_sec: float = 1.2,
         cache_ttl_sec: float = 900.0,
+        url_cache_ttl_sec: float = 180.0,
         api_client: httpx.Client | None = None,
         cdn_client: httpx.Client | None = None,
         max_cache_entries: int = 256,
@@ -112,6 +121,7 @@ class GDClient:
     ) -> None:
         self.rate_limiter = RateLimiter(min_interval_sec=min_interval_sec)
         self.cache_ttl_sec = cache_ttl_sec
+        self.url_cache_ttl_sec = min(float(cache_ttl_sec), max(1.0, float(url_cache_ttl_sec)))
         self._max_cache_entries = max(16, int(max_cache_entries))
         self._max_cover_entries = max(4, int(max_cover_entries))
         self._cache_lock = threading.Lock()
@@ -167,11 +177,18 @@ class GDClient:
             store.move_to_end(key)
             return val
 
-    def _cache_set(self, key: tuple[Any, ...], value: Any) -> None:
+    def _cache_set(
+        self,
+        key: tuple[Any, ...],
+        value: Any,
+        *,
+        ttl_sec: float | None = None,
+    ) -> None:
         now = time.monotonic()
+        effective_ttl = self.cache_ttl_sec if ttl_sec is None else float(ttl_sec)
         store, cap = self._cache_store_for(key)
         with self._cache_lock:
-            store[key] = (now + self.cache_ttl_sec, value)
+            store[key] = (now + effective_ttl, value)
             store.move_to_end(key)
             if len(store) > cap:
                 expired = [k for k, (exp, _) in store.items() if now > exp]
@@ -180,25 +197,50 @@ class GDClient:
                 while len(store) > cap:
                     store.popitem(last=False)
 
-    def _request_json(
+    def _cache_delete(self, key: tuple[Any, ...]) -> None:
+        store, _ = self._cache_store_for(key)
+        with self._cache_lock:
+            store.pop(key, None)
+
+    def invalidate_track_audio_cache(
+        self,
+        source: str,
+        track_id: str,
+        br: int | None = None,
+    ) -> None:
+        """Drop cached signed audio URL and probe results for a track (all bitrates when `br` is None)."""
+        target_brs = (int(br),) if br is not None else GD_VALID_BRS
+        with self._cache_lock:
+            for b in target_brs:
+                self._cache.pop(("probe", source, track_id, b), None)
+                url_params = {"types": "url", "source": source, "id": track_id, "br": b}
+                url_key = ("json", tuple(sorted((k, str(v)) for k, v in url_params.items())))
+                self._cache.pop(url_key, None)
+
+    def _request_json_with_meta(
         self,
         params: dict[str, Any],
         cancel_event: threading.Event | None = None,
         wait_cb: Callable[[float], None] | None = None,
-    ) -> Any:
+        *,
+        ttl_sec: float | None = None,
+        bypass_cache: bool = False,
+    ) -> tuple[Any, bool]:
         cache_key = ("json", tuple(sorted((k, str(v)) for k, v in params.items())))
-        cached = self._cache_get(cache_key)
-        if cached is not None:
-            return cached
+        if not bypass_cache:
+            cached = self._cache_get(cache_key)
+            if cached is not None:
+                return cached, True
 
         backoffs = (2.0, 5.0, 10.0)
         last_exc: Exception | None = None
         for attempt in range(len(backoffs) + 1):
             self.rate_limiter.acquire(cancel_event=cancel_event, wait_cb=wait_cb)
             # Re-check cache in case a concurrent caller populated the same key while waiting
-            cached = self._cache_get(cache_key)
-            if cached is not None:
-                return cached
+            if not bypass_cache:
+                cached = self._cache_get(cache_key)
+                if cached is not None:
+                    return cached, True
             try:
                 resp = self.api_client.get(GD_API_URL, params=params)
                 if resp.status_code == 503 and attempt < len(backoffs):
@@ -206,8 +248,8 @@ class GDClient:
                     continue
                 resp.raise_for_status()
                 data = resp.json()
-                self._cache_set(cache_key, data)
-                return data
+                self._cache_set(cache_key, data, ttl_sec=ttl_sec)
+                return data, False
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_exc = exc
                 if attempt < len(backoffs):
@@ -224,6 +266,24 @@ class GDClient:
         if last_exc is not None:
             raise last_exc
         raise RuntimeError("GD API request failed unexpectedly")
+
+    def _request_json(
+        self,
+        params: dict[str, Any],
+        cancel_event: threading.Event | None = None,
+        wait_cb: Callable[[float], None] | None = None,
+        *,
+        ttl_sec: float | None = None,
+        bypass_cache: bool = False,
+    ) -> Any:
+        data, _ = self._request_json_with_meta(
+            params,
+            cancel_event=cancel_event,
+            wait_cb=wait_cb,
+            ttl_sec=ttl_sec,
+            bypass_cache=bypass_cache,
+        )
+        return data
 
     def search(
         self,
@@ -445,16 +505,17 @@ class GDClient:
         )
         return combined
 
-    def get_audio_url(
+    def _get_audio_url_internal(
         self,
         source: str,
         track_id: str,
         br: int = 999,
         cancel_event: threading.Event | None = None,
         wait_cb: Callable[[float], None] | None = None,
-    ) -> tuple[str, int, int]:
-        """Fetch direct stream URL, reported bitrate, and reported byte size from GD API."""
-        data = self._request_json(
+        *,
+        bypass_cache: bool = False,
+    ) -> tuple[str, int, int, bool]:
+        data, was_cached = self._request_json_with_meta(
             {
                 "types": "url",
                 "source": source,
@@ -463,9 +524,11 @@ class GDClient:
             },
             cancel_event=cancel_event,
             wait_cb=wait_cb,
+            ttl_sec=self.url_cache_ttl_sec,
+            bypass_cache=bypass_cache,
         )
         if not isinstance(data, dict):
-            return "", -1, 0
+            return "", -1, 0, was_cached
         url = str(data.get("url") or "").strip()
         try:
             actual_br = int(data.get("br") or -1)
@@ -476,8 +539,37 @@ class GDClient:
         except (TypeError, ValueError):
             size = 0
         if not url or actual_br == -1:
-            return "", -1, 0
+            return "", -1, 0, was_cached
+        return url, actual_br, size, was_cached
+
+    def get_audio_url(
+        self,
+        source: str,
+        track_id: str,
+        br: int = 999,
+        cancel_event: threading.Event | None = None,
+        wait_cb: Callable[[float], None] | None = None,
+        *,
+        bypass_cache: bool = False,
+    ) -> tuple[str, int, int]:
+        """Fetch direct stream URL, reported bitrate, and reported byte size from GD API."""
+        url, actual_br, size, _ = self._get_audio_url_internal(
+            source,
+            track_id,
+            br=br,
+            cancel_event=cancel_event,
+            wait_cb=wait_cb,
+            bypass_cache=bypass_cache,
+        )
         return url, actual_br, size
+
+    @staticmethod
+    def _fallback_brs_for(source: str, requested_br: int) -> tuple[int, ...]:
+        lower = [b for b in GD_VALID_BRS if b < requested_br]
+        # JOOX maps br=740 identically to br=999 (F000...flac), so skip 740 to avoid a duplicate dead call
+        if source == "joox" and requested_br == 999:
+            lower = [b for b in lower if b != 740]
+        return tuple(lower)
 
     def probe_track_audio(
         self,
@@ -486,7 +578,7 @@ class GDClient:
         cancel_event: threading.Event | None = None,
         wait_cb: Callable[[float], None] | None = None,
     ) -> GDTrack:
-        """Resolve audio URL and verify real FLAC bit depth / sample rate / byte length."""
+        """Resolve audio URL and verify real stream quality, downgrading cleanly on dead CDN links."""
         if cancel_event is not None and cancel_event.is_set():
             raise DownloadCancelledError("已取消")
         cache_key = ("probe", track.source, track.id, br)
@@ -495,25 +587,104 @@ class GDClient:
             url, quality = cached
             return replace(track, audio_url=url, quality=quality)
 
-        url, actual_br, size = self.get_audio_url(
-            track.source,
-            track.id,
-            br=br,
-            cancel_event=cancel_event,
-            wait_cb=wait_cb,
-        )
-        if not url:
-            return replace(track, audio_url="", quality=None)
-        if cancel_event is not None and cancel_event.is_set():
-            raise DownloadCancelledError("已取消")
+        def _probe_tier(req_br: int, failed_paths: set[str]) -> tuple[str, Any, bool]:
+            """Return (url, quality, should_try_lower_tier)."""
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelledError("已取消")
+            try:
+                url, actual_br, size, was_cached = self._get_audio_url_internal(
+                    track.source,
+                    track.id,
+                    br=req_br,
+                    cancel_event=cancel_event,
+                    wait_cb=wait_cb,
+                )
+            except DownloadCancelledError:
+                raise
+            except (httpx.HTTPError, ValueError):
+                return "", None, False
 
-        quality = probe_remote_audio(
-            self.cdn_client,
-            url,
-            reported_br=actual_br,
-            reported_size=size,
-        )
-        self._cache_set(cache_key, (url, quality))
+            if not url:
+                return "", None, False
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelledError("已取消")
+
+            url_path = url.split("?", 1)[0]
+            if url_path in failed_paths:
+                return "", None, True
+
+            try:
+                quality = probe_remote_audio(
+                    self.cdn_client,
+                    url,
+                    reported_br=actual_br,
+                    reported_size=size,
+                )
+                return url, quality, False
+            except DownloadCancelledError:
+                raise
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code in _DEAD_URL_STATUS_CODES:
+                    self.invalidate_track_audio_cache(track.source, track.id, br=req_br)
+                    if was_cached:
+                        try:
+                            fresh_url, fresh_br, fresh_size, _ = self._get_audio_url_internal(
+                                track.source,
+                                track.id,
+                                br=req_br,
+                                cancel_event=cancel_event,
+                                wait_cb=wait_cb,
+                                bypass_cache=True,
+                            )
+                        except DownloadCancelledError:
+                            raise
+                        except (httpx.HTTPError, ValueError):
+                            fresh_url, fresh_br, fresh_size = "", -1, 0
+                        if fresh_url and fresh_url != url:
+                            try:
+                                quality = probe_remote_audio(
+                                    self.cdn_client,
+                                    fresh_url,
+                                    reported_br=fresh_br,
+                                    reported_size=fresh_size,
+                                )
+                                return fresh_url, quality, False
+                            except DownloadCancelledError:
+                                raise
+                            except httpx.HTTPStatusError as exc2:
+                                if exc2.response.status_code in _DEAD_URL_STATUS_CODES:
+                                    self.invalidate_track_audio_cache(track.source, track.id, br=req_br)
+                                    failed_paths.add(fresh_url.split("?", 1)[0])
+                                    failed_paths.add(url_path)
+                                    return "", None, True
+                                return "", None, False
+                            except (httpx.HTTPError, ValueError):
+                                return "", None, False
+                    failed_paths.add(url_path)
+                    return "", None, True
+                return "", None, False
+            except (httpx.HTTPError, ValueError):
+                return "", None, False
+
+        failed_paths: set[str] = set()
+        url, quality, try_lower = _probe_tier(br, failed_paths)
+        downgraded = False
+        if not url and try_lower:
+            for fb_br in self._fallback_brs_for(track.source, br):
+                url, quality, try_lower = _probe_tier(fb_br, failed_paths)
+                if url and quality is not None:
+                    downgraded = True
+                    break
+                if not try_lower:
+                    break
+
+        if not url or quality is None:
+            return replace(track, audio_url="", quality=None)
+
+        if downgraded:
+            quality = replace(quality, downgraded_from_br=br)
+
+        self._cache_set(cache_key, (url, quality), ttl_sec=self.url_cache_ttl_sec)
         return replace(track, audio_url=url, quality=quality)
 
     def download_audio(
@@ -604,16 +775,21 @@ class GDClient:
         if cached is not None:
             return cached
 
-        data = self._request_json(
-            {
-                "types": "pic",
-                "source": source,
-                "id": pic_id,
-                "size": 500,
-            },
-            cancel_event=cancel_event,
-            wait_cb=wait_cb,
-        )
+        try:
+            data = self._request_json(
+                {
+                    "types": "pic",
+                    "source": source,
+                    "id": pic_id,
+                    "size": 500,
+                },
+                cancel_event=cancel_event,
+                wait_cb=wait_cb,
+            )
+        except DownloadCancelledError:
+            raise
+        except (httpx.HTTPError, ValueError):
+            return None
         base_url = str(data.get("url") or "").strip() if isinstance(data, dict) else ""
         if not base_url:
             return None
@@ -643,15 +819,20 @@ class GDClient:
         """Fetch GD fallback lyric keeping ONLY original `lyric` and discarding `tlyric`."""
         if not lyric_id:
             return ""
-        data = self._request_json(
-            {
-                "types": "lyric",
-                "source": source,
-                "id": lyric_id,
-            },
-            cancel_event=cancel_event,
-            wait_cb=wait_cb,
-        )
+        try:
+            data = self._request_json(
+                {
+                    "types": "lyric",
+                    "source": source,
+                    "id": lyric_id,
+                },
+                cancel_event=cancel_event,
+                wait_cb=wait_cb,
+            )
+        except DownloadCancelledError:
+            raise
+        except (httpx.HTTPError, ValueError):
+            return ""
         if not isinstance(data, dict):
             return ""
         return str(data.get("lyric") or "").strip()

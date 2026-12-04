@@ -14,6 +14,7 @@ from ..audio_probe import parse_filename_query, read_local_audio_info
 from ..config import save_settings
 from ..models import (
     AppSettings,
+    AudioQualityInfo,
     CoverArt,
     GDTrack,
     LyricResult,
@@ -54,11 +55,10 @@ class _ModeWorkspaceState:
     lyric_candidates: list[LyricResult] = field(default_factory=list)
     active_lyric_idx: int = -1
     raw_lyric_offset_ms: int = 0
-    selection_note_text: str = ""
-    selection_note_visible: bool = False
     quality_options: list[tuple[str, Any]] = field(default_factory=list)
     quality_current_idx: int = -1
     quality_text: str = "未選取歌曲"
+    quality_tooltip: str = ""
     quality_state: str = "neutral"
     preview_source: str = ""
     preview_duration: float = 0.0
@@ -84,8 +84,6 @@ class _WorkspaceMixin:
         self.quality_badge.setText("未選取歌曲")
         self.quality_badge.setToolTip("")
         self._set_widget_prop(self.quality_badge, "qualityState", "neutral")
-        self.selection_note_label.setText("")
-        self.selection_note_label.setVisible(False)
         self._set_cover(None)
         self._populate_lyric_candidates([], None)
         self._highlight_lyric_line(None)
@@ -122,14 +120,13 @@ class _WorkspaceMixin:
         ]
         st.active_lyric_idx = self.lyric_combo.currentIndex()
         st.raw_lyric_offset_ms = self._raw_lyric_offset_ms
-        st.selection_note_text = self.selection_note_label.text()
-        st.selection_note_visible = self.selection_note_label.isVisible()
         st.quality_options = [
             (self.quality_badge.option_text(i), self.quality_badge.option_data(i))
             for i in range(self.quality_badge.option_count())
         ]
         st.quality_current_idx = self.quality_badge.current_index()
         st.quality_text = self.quality_badge.text()
+        st.quality_tooltip = self.quality_badge.toolTip()
         st.quality_state = str(self.quality_badge.property("qualityState") or "neutral")
         st.preview_source = self._preview_source
         st.preview_duration = self._preview_duration
@@ -171,14 +168,8 @@ class _WorkspaceMixin:
 
         self.quality_badge.set_options(st.quality_options, current_index=max(0, st.quality_current_idx))
         self.quality_badge.setText(st.quality_text)
-        tip = st.quality_text
-        if self.quality_badge.has_dropdown:
-            tip = f"{tip}（點擊切換已探測音源）"
-        self.quality_badge.setToolTip(tip)
+        self.quality_badge.setToolTip(st.quality_tooltip)
         self._set_widget_prop(self.quality_badge, "qualityState", st.quality_state)
-
-        self.selection_note_label.setText(st.selection_note_text)
-        self.selection_note_label.setVisible(st.selection_note_visible)
 
         selected_lyr = (
             st.lyric_candidates[st.active_lyric_idx]
@@ -235,6 +226,9 @@ class _WorkspaceMixin:
         if self._mode == "gd":
             self.mode_stack.setCurrentIndex(0)
             self.left_table_stack.setCurrentIndex(0)
+            if self.candidate_table.isColumnHidden(3):
+                self.candidate_table.setColumnHidden(3, False)
+                self._cand_col_layout.refit()
             self.export_btn.setText("下載並內嵌輸出")
             if self._gd_searched and not self._candidates:
                 self.cand_table_wrap.set_content("查無相符歌曲", "調整上方關鍵字或切換音源", "search")
@@ -243,6 +237,9 @@ class _WorkspaceMixin:
         elif self._mode == "local":
             self.mode_stack.setCurrentIndex(1)
             self.left_table_stack.setCurrentIndex(0)
+            if not self.candidate_table.isColumnHidden(3):
+                self.candidate_table.setColumnHidden(3, True)
+                self._cand_col_layout.refit()
             self.local_file_label.setVisible(self._local_audio_path is not None)
             self.export_btn.setText(
                 "內嵌並覆寫原檔" if self.settings.local_overwrite_in_place else "內嵌並輸出檔案"
@@ -412,7 +409,7 @@ class _WorkspaceMixin:
         out_str = self.settings.output_dir
         name = Path(out_str).name or out_str
         self.open_output_btn.setText(f"輸出：{name}")
-        self.open_output_btn.setToolTip(f"開啟輸出資料夾：{out_str}")
+        self.open_output_btn.setToolTip(f"開啟輸出資料夾 · {out_str}")
 
     def _choose_output_dir(self) -> None:
         chosen = QFileDialog.getExistingDirectory(self, "選擇輸出資料夾", self.settings.output_dir)
@@ -452,6 +449,8 @@ class _WorkspaceMixin:
             self._apply_theme()
         else:
             self._refresh_status_pills()
+        if self.settings.gd_audio_br != old_br:
+            self._refresh_candidate_quality_column()
         if (
             self.settings.gd_audio_br != old_br
             and self._mode == "gd"
@@ -484,9 +483,9 @@ class _WorkspaceMixin:
             self.source_combo.setCurrentIndex(idx if idx >= 0 else 0)
             if target_mode == "custom":
                 full_summary = format_gd_sources_summary(self.settings.gd_custom_sources, compact=False)
-                self.source_combo.setToolTip(f"目前自訂音源：{full_summary}（點擊可重新自訂）")
+                self.source_combo.setToolTip(f"自訂音源：{full_summary}")
             else:
-                self.source_combo.setToolTip("選擇 GD 搜尋音源（可選「自訂...」勾選其他來源）")
+                self.source_combo.setToolTip("選擇搜尋音源")
             self.source_combo.blockSignals(False)
 
         if hasattr(self, "gd_quality_combo"):
@@ -522,6 +521,8 @@ class _WorkspaceMixin:
             self._sync_gd_source_and_quality_controls()
             self._refresh_status_pills()
             self._refresh_icons(self._palette)
+            if new_br != old_br:
+                self._refresh_candidate_quality_column()
             if new_br != old_br and self._mode == "gd" and self._current_bundle is not None and not self._is_busy:
                 self._load_candidate_bundle(self._current_bundle.selected_track)
             summary = format_gd_sources_summary(sources, compact=False)
@@ -547,6 +548,7 @@ class _WorkspaceMixin:
         self.pipeline.update_settings(self.settings)
         self._refresh_status_pills()
         self._refresh_icons(self._palette)
+        self._refresh_candidate_quality_column()
         if self._mode == "gd" and self._current_bundle is not None and not self._is_busy:
             self._load_candidate_bundle(self._current_bundle.selected_track)
         elif self._current_bundle is not None:
@@ -786,6 +788,92 @@ class _WorkspaceMixin:
         self._suppress_table_select = False
         self._load_candidate_bundle(tracks[0])
 
+    def _format_candidate_quality_cell(
+        self,
+        track: GDTrack,
+        pal: Any,
+    ) -> tuple[str, str, QColor | None]:
+        """Format compact probed-quality text, tooltip, and color for candidate_table col 3."""
+        key = (self.settings.gd_audio_br, track.source, track.id)
+        if key in self._probed_qualities:
+            q: AudioQualityInfo | None = self._probed_qualities[key]
+            probed = True
+        elif track.quality is not None:
+            q = track.quality
+            probed = True
+        else:
+            q = None
+            probed = False
+
+        if not probed:
+            return "—", "點擊後探測音質", QColor(pal.muted)
+        if q is None:
+            return "無串流", "無可用串流", QColor(pal.muted)
+
+        text = q.compact_label()
+        if q.downgraded_from_br is not None:
+            tip = f"{q.quality_label()}（原音質無檔已降階）"
+            color: QColor | None = QColor(pal.warning)
+        elif q.is_24bit_lossless:
+            tip = q.quality_label()
+            color = QColor(pal.success)
+        elif track.is_variant_penalized:
+            tip = q.quality_label()
+            color = QColor(pal.muted)
+        else:
+            tip = q.quality_label()
+            color = None
+        return text, tip, color
+
+    def _apply_candidate_quality_cell(self, row: int, track: GDTrack, pal: Any | None = None) -> None:
+        if row < 0 or row >= self.candidate_table.rowCount():
+            return
+        active_pal = pal or self._palette
+        q_text, q_tip, q_color = self._format_candidate_quality_cell(track, active_pal)
+        item = self.candidate_table.item(row, 3)
+        if item is None:
+            item = QTableWidgetItem(q_text)
+            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.candidate_table.setItem(row, 3, item)
+        else:
+            item.setText(q_text)
+            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        item.setToolTip(q_tip)
+        if q_color is not None:
+            item.setForeground(q_color)
+        else:
+            item.setForeground(QColor(active_pal.text))
+
+    def _refresh_candidate_quality_column(self) -> None:
+        if self._mode != "gd":
+            return
+        for row, track in enumerate(self._candidates):
+            self._apply_candidate_quality_cell(row, track)
+        self._cand_col_layout.refit()
+
+    def _record_bundle_probed_qualities(self, bundle: TrackBundle) -> None:
+        if bundle.local_audio_path is not None:
+            return
+        br = self.settings.gd_audio_br
+        probed_tracks: list[GDTrack] = list(bundle.probed_counterparts)
+        if not any(
+            (c.source, c.id) == (bundle.selected_track.source, bundle.selected_track.id)
+            for c in probed_tracks
+        ):
+            probed_tracks.append(bundle.selected_track)
+        updated_keys: set[tuple[str, str]] = set()
+        for pt in probed_tracks:
+            self._probed_qualities[(br, pt.source, pt.id)] = pt.quality
+            updated_keys.add((pt.source, pt.id))
+        if self._mode == "gd" and updated_keys:
+            changed = False
+            for row, cand in enumerate(self._candidates):
+                if (cand.source, cand.id) in updated_keys:
+                    self._apply_candidate_quality_cell(row, cand)
+                    changed = True
+            if changed:
+                self._cand_col_layout.refit()
+
     def populate_candidates(self, tracks: list[GDTrack]) -> None:
         """Render GD search candidates into the two-line candidate table."""
         self._candidates = list(tracks)
@@ -818,6 +906,7 @@ class _WorkspaceMixin:
             self.candidate_table.setItem(row, 0, main_item)
             self.candidate_table.setItem(row, 1, src_item)
             self.candidate_table.setItem(row, 2, ver_item)
+            self._apply_candidate_quality_cell(row, t, pal)
         self._suppress_table_select = False
         self._cand_col_layout.refit()
         self.cand_table_wrap.set_empty(len(tracks) == 0)
@@ -887,6 +976,7 @@ class _WorkspaceMixin:
             self.toast.show_toast(f"已複製：{t.artist_str} - {t.name}", level="info")
 
     def _on_bundle_ready_for_mode(self, bundle: TrackBundle, target_mode: str) -> None:
+        self._record_bundle_probed_qualities(bundle)
         if self._mode == target_mode:
             self.apply_bundle_to_ui(bundle)
             return
@@ -915,6 +1005,7 @@ class _WorkspaceMixin:
                 st.preview_duration = float(bundle.local_quality.duration_sec or 0.0) if bundle.local_quality else 0.0
                 if bundle.local_quality is not None:
                     st.quality_text = f"本地音質：{bundle.local_quality.quality_label()}"
+                    st.quality_tooltip = ""
                     st.quality_state = "hi_res" if bundle.local_quality.is_24bit_lossless else "standard"
                 st.quality_options = []
                 st.quality_current_idx = -1
@@ -938,6 +1029,13 @@ class _WorkspaceMixin:
                 else:
                     st.quality_options = []
                     st.quality_current_idx = -1
+                tip_parts: list[str] = []
+                if t.quality is not None and t.quality.downgraded_from_br is not None:
+                    orig_lbl = gd_quality_label(t.quality.downgraded_from_br, short=True)
+                    tip_parts.append(f"原音質（{orig_lbl}）無檔已降階")
+                if len(playable) >= 2:
+                    tip_parts.append("點擊切換音源")
+                st.quality_tooltip = " · ".join(tip_parts)
 
     def _load_candidate_bundle(self, track: GDTrack) -> None:
         target_mode = self._mode if self._mode in ("gd", "local") else "gd"

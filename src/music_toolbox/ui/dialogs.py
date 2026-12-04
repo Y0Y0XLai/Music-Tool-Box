@@ -424,8 +424,8 @@ class CloseConfirmDialog(ThemedDialog):
         vbox.addWidget(self.prompt_label)
 
         radio_col = QVBoxLayout()
-        radio_col.setContentsMargins(4, 2, 4, 2)
-        radio_col.setSpacing(10)
+        radio_col.setContentsMargins(0, 2, 0, 2)
+        radio_col.setSpacing(6)
         self.tray_radio = QRadioButton("縮小至系統匣")
         self.exit_radio = QRadioButton("直接退出")
         if default_behavior == CloseBehavior.EXIT:
@@ -436,8 +436,10 @@ class CloseConfirmDialog(ThemedDialog):
         radio_col.addWidget(self.exit_radio)
         vbox.addLayout(radio_col)
 
+        if show_remember:
+            vbox.addSpacing(2)
         self.remember_cb = QCheckBox("不再提示")
-        self.remember_cb.setToolTip("可於設定中修改")
+        self.remember_cb.setToolTip("可於設定中恢復提示")
         self.remember_cb.setVisible(show_remember)
         vbox.addWidget(self.remember_cb)
 

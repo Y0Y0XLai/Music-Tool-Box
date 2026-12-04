@@ -156,7 +156,7 @@ class _WindowBuilderMixin:
         self.sidebar_toggle_btn.setIconSize(QSize(20, 20))
         self.sidebar_toggle_btn.setCheckable(True)
         self.sidebar_toggle_btn.setChecked(self._sidebar_expanded)
-        self.sidebar_toggle_btn.setToolTip("收合 / 展開導覽側欄 (Ctrl+B)")
+        self.sidebar_toggle_btn.setToolTip("切換側欄 · Ctrl+B")
         self.sidebar_toggle_btn.setAccessibleName("收合或展開導覽側欄")
         self.sidebar_toggle_btn.clicked.connect(self.toggle_sidebar)
         ts_row.addWidget(self.sidebar_toggle_btn)
@@ -172,11 +172,11 @@ class _WindowBuilderMixin:
         self._side_vbox.setSpacing(4)
         side_vbox = self._side_vbox
 
-        self.gd_mode_btn = NavSidebarButton("線上搜尋", "search", tooltip="線上搜尋下載 (Ctrl+1)")
+        self.gd_mode_btn = NavSidebarButton("線上搜尋", "search", tooltip="線上搜尋 · Ctrl+1")
         self.gd_mode_btn.setChecked(True)
-        self.local_mode_btn = NavSidebarButton("本地補全", "music", tooltip="本地音檔補全 (Ctrl+2)")
-        self.batch_mode_btn = NavSidebarButton("批次補全", "folder", tooltip="資料夾批次補全 (Ctrl+3)")
-        self.queue_mode_btn = NavSidebarButton("下載佇列", "queue", tooltip="下載佇列與紀錄 (Ctrl+4)")
+        self.local_mode_btn = NavSidebarButton("本地補全", "music", tooltip="本地補全 · Ctrl+2")
+        self.batch_mode_btn = NavSidebarButton("批次補全", "folder", tooltip="批次補全 · Ctrl+3")
+        self.queue_mode_btn = NavSidebarButton("下載佇列", "queue", tooltip="下載佇列 · Ctrl+4")
 
         self.mode_group = QButtonGroup(self)
         self.mode_group.setExclusive(True)
@@ -192,7 +192,7 @@ class _WindowBuilderMixin:
 
         side_vbox.addStretch(1)
 
-        self.settings_btn = NavSidebarButton("設定", "settings", checkable=False, tooltip="設定 (Ctrl+,)")
+        self.settings_btn = NavSidebarButton("設定", "settings", checkable=False, tooltip="設定 · Ctrl+,")
         self.settings_btn.clicked.connect(self._open_settings)
 
         side_vbox.addWidget(self.settings_btn)
@@ -256,7 +256,7 @@ class _WindowBuilderMixin:
 
         self.gd_quality_combo = SafeComboBox()
         self.gd_quality_combo.setAccessibleName("選擇 GD 音質")
-        self.gd_quality_combo.setToolTip("GD 音訊請求目標音質（亦可在設定調整）")
+        self.gd_quality_combo.setToolTip("目標音質")
         for br_val, _full_lbl, short_lbl in GD_QUALITY_OPTIONS:
             self.gd_quality_combo.addItem(short_lbl, br_val)
         self.gd_quality_combo.currentIndexChanged.connect(self._on_gd_quality_combo_changed)
@@ -399,7 +399,7 @@ class _WindowBuilderMixin:
         self.cmd_palette_btn.setProperty("iconOnly", "true")
         self.cmd_palette_btn.setFixedSize(32, 32)
         self.cmd_palette_btn.setIconSize(QSize(18, 18))
-        self.cmd_palette_btn.setToolTip("指令面板 (Ctrl+K)")
+        self.cmd_palette_btn.setToolTip("指令面板 · Ctrl+K")
         self.cmd_palette_btn.setAccessibleName("開啟指令面板")
         self.cmd_palette_btn.clicked.connect(self.open_command_palette)
 
@@ -410,7 +410,7 @@ class _WindowBuilderMixin:
         self.view_toggle_btn.setIconSize(QSize(18, 18))
         self.view_toggle_btn.setCheckable(True)
         self.view_toggle_btn.setChecked(True)
-        self.view_toggle_btn.setToolTip("收合 / 展開右側詳情欄")
+        self.view_toggle_btn.setToolTip("切換詳情欄")
         self.view_toggle_btn.setAccessibleName("收合或展開右側詳情欄")
         self.view_toggle_btn.clicked.connect(self._on_view_button_clicked)
 
@@ -427,7 +427,7 @@ class _WindowBuilderMixin:
 
         # Index 0: Candidate search results / local match results
         self.candidate_table = self._configure_table(
-            ["歌曲", "來源", "版本"],
+            ["歌曲", "來源", "版本", "音質"],
             accessible_name="搜尋結果列表",
             multi_select=True,
         )
@@ -438,6 +438,7 @@ class _WindowBuilderMixin:
             fit_cols={
                 1: ("來源", "JOOX", "網易雲"),
                 2: ("版本", "錄音室原版", "Live / 改編"),
+                3: ("音質", "24-bit FLAC", "320K MP3", "無串流"),
             },
             min_stretch_w=176,
             extra_pad=28,
@@ -592,7 +593,7 @@ class _WindowBuilderMixin:
         self.cover_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.cover_label.setObjectName("CoverPreview")
         self.cover_label.setProperty("hasCover", "false")
-        self.cover_label.setToolTip("點擊放大預覽或拖放圖片至此更換封面")
+        self.cover_label.setToolTip("點擊放大 · 拖放更換")
         self.cover_dim_label = QLabel("—")
         self.cover_dim_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.cover_dim_label.setObjectName("MutedLabel")
@@ -605,7 +606,7 @@ class _WindowBuilderMixin:
         cover_btn_row.setSpacing(4)
         self.replace_cover_btn = QPushButton("更換")
         self.replace_cover_btn.setObjectName("InlineBtn")
-        self.replace_cover_btn.setToolTip("從電腦選擇更換封面")
+        self.replace_cover_btn.setToolTip("更換封面")
         self.replace_cover_btn.setAccessibleName("更換封面圖片")
         self.replace_cover_btn.clicked.connect(self._pick_local_cover)
 
@@ -629,11 +630,6 @@ class _WindowBuilderMixin:
         self.quality_badge = QualityBadgeButton("未選取歌曲")
         self.quality_badge.setAccessibleName("音質資訊與音源切換")
         self.quality_badge.option_selected.connect(self._on_audio_source_changed)
-
-        self.selection_note_label = QLabel("")
-        self.selection_note_label.setObjectName("MutedLabel")
-        self.selection_note_label.setWordWrap(True)
-        self.selection_note_label.setVisible(False)
 
         form = QFormLayout()
         form.setContentsMargins(0, 0, 0, 0)
@@ -689,7 +685,6 @@ class _WindowBuilderMixin:
         self.tag_diff_label.setVisible(False)
 
         fields_col.addWidget(self.quality_badge)
-        fields_col.addWidget(self.selection_note_label)
         fields_col.addLayout(form)
         fields_col.addWidget(self.more_tags_btn)
         fields_col.addWidget(self.more_tags_widget)
@@ -795,13 +790,13 @@ class _WindowBuilderMixin:
 
         self.refetch_lyrics_btn = QPushButton("重抓")
         self.refetch_lyrics_btn.setObjectName("InlineBtn")
-        self.refetch_lyrics_btn.setToolTip("重新抓取逐字原文歌詞")
+        self.refetch_lyrics_btn.setToolTip("重抓歌詞")
         self.refetch_lyrics_btn.setAccessibleName("重新抓取歌詞")
         self.refetch_lyrics_btn.clicked.connect(self._refetch_lyrics)
 
         self.save_lyrics_btn = QPushButton("下載")
         self.save_lyrics_btn.setObjectName("InlineBtn")
-        self.save_lyrics_btn.setToolTip("將目前歌詞另存為 .lrc / .txt 檔案")
+        self.save_lyrics_btn.setToolTip("另存歌詞檔案")
         self.save_lyrics_btn.setAccessibleName("下載歌詞檔案")
         self.save_lyrics_btn.setEnabled(False)
         self.save_lyrics_btn.clicked.connect(self._save_lyrics_to_file)
@@ -931,7 +926,7 @@ class _WindowBuilderMixin:
         self.status_update_pill = QPushButton("")
         self.status_update_pill.setObjectName("StatusUpdateBtn")
         self.status_update_pill.setVisible(False)
-        self.status_update_pill.setToolTip("有可用更新，點擊查看並安裝")
+        self.status_update_pill.setToolTip("查看可用更新")
         self.status_update_pill.clicked.connect(self._open_latest_update_dialog)
 
         self.version_label = QLabel(f"v{APP_VERSION}")

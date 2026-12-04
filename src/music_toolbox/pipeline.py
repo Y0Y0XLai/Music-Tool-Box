@@ -11,6 +11,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Callable, Sequence
 
+import httpx
+
 from .audio_probe import parse_filename_query, read_local_audio_info
 from .formatting import SpeedTracker
 from .gd_client import DownloadCancelledError, GDClient
@@ -26,6 +28,7 @@ from .models import (
     GDTrack,
     LyricResult,
     TrackBundle,
+    gd_quality_label,
     normalize_gd_source_id,
 )
 from .tagger import embed_all_metadata, sanitize_filename
@@ -278,12 +281,20 @@ class MusicPipeline:
         )
         effective_strict = bool(strict_24bit and br == 999)
 
-        probed_selected = self.gd_client.probe_track_audio(
-            selected,
-            br=br,
-            cancel_event=cancel_event,
-            wait_cb=wait_cb,
-        )
+        def _safe_probe(target: GDTrack) -> GDTrack:
+            try:
+                return self.gd_client.probe_track_audio(
+                    target,
+                    br=br,
+                    cancel_event=cancel_event,
+                    wait_cb=wait_cb,
+                )
+            except DownloadCancelledError:
+                raise
+            except (httpx.HTTPError, ValueError):
+                return replace(target, audio_url="", quality=None)
+
+        probed_selected = _safe_probe(selected)
         probed_list: list[GDTrack] = [probed_selected]
 
         seen_sources = {selected.source}
@@ -294,12 +305,7 @@ class MusicPipeline:
                 continue
             if not is_same_song(selected, cand):
                 continue
-            probed_cand = self.gd_client.probe_track_audio(
-                cand,
-                br=br,
-                cancel_event=cancel_event,
-                wait_cb=wait_cb,
-            )
+            probed_cand = _safe_probe(cand)
             if probed_cand.audio_url and is_same_song(probed_selected, probed_cand):
                 probed_list.append(probed_cand)
                 seen_sources.add(cand.source)
@@ -314,7 +320,13 @@ class MusicPipeline:
 
         q_label = best.quality.quality_label() if best.quality else "未知音質"
         if best.source != selected.source or best.id != selected.id:
-            note = f"已自動改選 {best.source_label} 同曲更高音質（{q_label}）"
+            if not probed_selected.audio_url or probed_selected.quality is None:
+                note = f"原音源 {selected.source_label} 無法取得串流，已自動改選 {best.source_label}（{q_label}）"
+            else:
+                note = f"已自動改選 {best.source_label} 同曲更高音質（{q_label}）"
+        elif best.quality is not None and best.quality.downgraded_from_br is not None:
+            orig_lbl = gd_quality_label(best.quality.downgraded_from_br, short=True)
+            note = f"{best.source_label} 目標音質（{orig_lbl}）無可用檔案，已自動降階為 {q_label}"
         elif br == 999:
             note = f"已確認 {best.source_label} 最高音質（{q_label}）"
         else:
@@ -1085,12 +1097,69 @@ class MusicPipeline:
         try:
             if status_cb:
                 status_cb(f"正在從 {track.source_label} 下載音訊 ({track.quality.quality_label()})...")
-            self.gd_client.download_audio(
-                track.audio_url,
-                raw_tmp_path,
-                progress_cb=_wrapped_progress if (progress_cb or speed_cb) else None,
-                cancel_event=cancel_event,
-            )
+            try:
+                self.gd_client.download_audio(
+                    track.audio_url,
+                    raw_tmp_path,
+                    progress_cb=_wrapped_progress if (progress_cb or speed_cb) else None,
+                    cancel_event=cancel_event,
+                )
+            except httpx.HTTPStatusError as exc:
+                status_code = exc.response.status_code
+                if status_code not in (403, 404, 410):
+                    raise
+                # Signed CDN link may have expired between probing and download; refresh once and retry
+                self.gd_client.invalidate_track_audio_cache(track.source, track.id)
+                refreshed = self.gd_client.probe_track_audio(
+                    track,
+                    br=cfg.gd_audio_br,
+                    cancel_event=cancel_event,
+                )
+                if (
+                    not refreshed.audio_url
+                    or refreshed.quality is None
+                    or refreshed.audio_url == track.audio_url
+                ):
+                    raise RuntimeError(
+                        f"{track.source_label} 音訊串流連結已失效或找不到檔案（HTTP {status_code}），請重新選取曲目或切換其他音源"
+                    ) from exc
+                if cfg.effective_strict_24bit and not refreshed.quality.is_24bit_lossless:
+                    raise ValueError(
+                        f"已啟用「僅限 24-bit 無損」，重新取得連結後僅提供 {refreshed.quality.quality_label()}。"
+                    ) from exc
+                bundle.selected_track = refreshed
+                track = refreshed
+                new_ext = refreshed.quality.extension or ext
+                if new_ext != ext:
+                    alt_raw = self._build_output_path(
+                        title,
+                        artist,
+                        new_ext,
+                        track.name,
+                        album=album,
+                        track_number=track_number,
+                        year=year,
+                        settings=cfg,
+                    )
+                    alt_resolved, alt_skipped = resolve_output_conflict(alt_raw, cfg.file_conflict_policy)
+                    if alt_skipped or alt_resolved is None:
+                        raise OutputSkippedError(alt_raw)
+                    dest_path = alt_resolved
+                if status_cb:
+                    status_cb(
+                        f"串流連結已重新取得，正從 {track.source_label} 下載音訊 ({track.quality.quality_label()})..."
+                    )
+                try:
+                    self.gd_client.download_audio(
+                        track.audio_url,
+                        raw_tmp_path,
+                        progress_cb=_wrapped_progress if (progress_cb or speed_cb) else None,
+                        cancel_event=cancel_event,
+                    )
+                except httpx.HTTPStatusError as exc2:
+                    raise RuntimeError(
+                        f"{track.source_label} 音訊下載失敗（HTTP {exc2.response.status_code}），請重新選取曲目或切換其他音源"
+                    ) from exc2
             if speed_cb:
                 speed_cb(0.0)
             if status_cb:

@@ -163,11 +163,21 @@ class AudioQualityInfo:
     reported_br: int | None = None
     extension: str = ".flac"
     mime_type: str = ""
+    downgraded_from_br: int | None = None
 
     @property
     def is_24bit_lossless(self) -> bool:
         """Return True only when the stream is verified 24-bit FLAC."""
         return self.is_flac and self.bits_per_sample == 24
+
+    def compact_label(self) -> str:
+        """Format a short single-line label suitable for compact table columns."""
+        if self.is_flac:
+            return f"{self.bits_per_sample}-bit FLAC" if self.bits_per_sample else "FLAC"
+        fmt = (self.extension or "").lstrip(".").upper() or "音訊"
+        if self.reported_br and self.reported_br > 0:
+            return f"{self.reported_br}K {fmt}"
+        return fmt
 
     def quality_label(self) -> str:
         """Format a concise human-readable quality badge."""

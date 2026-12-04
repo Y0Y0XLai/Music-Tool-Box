@@ -233,9 +233,9 @@ class _BatchMixin:
         can_resume = (ready_cnt > 0 or done_cnt > 0) and pending_cnt > 0
         self.batch_match_btn.setText("繼續匹配" if can_resume else "自動匹配")
         self.batch_match_btn.setToolTip(
-            f"繼續匹配剩餘 {pending_cnt} 首未處理音檔（保留已備妥與已完成項目）"
+            f"繼續匹配剩餘 {pending_cnt} 首"
             if can_resume
-            else "自動為已勾選音檔搜尋封面、標籤與逐字歌詞"
+            else "自動匹配已勾選音檔"
         )
         self.batch_match_btn.setEnabled(not busy and total > 0)
         self.batch_retry_failed_btn.setEnabled(not busy and failed_cnt > 0)
@@ -380,9 +380,9 @@ class _BatchMixin:
         except Exception:
             self.quality_badge.setText(f"本地音檔：{item.audio_path.name}")
             self._set_widget_prop(self.quality_badge, "qualityState", "neutral")
-        self.quality_badge.setToolTip(self.quality_badge.text())
-        self.selection_note_label.setText(item.error or "")
-        self.selection_note_label.setVisible(bool(item.error))
+        self.quality_badge.setToolTip("")
+        if item.error:
+            self.toast.show_toast(item.error, level="warning")
         self._update_preview_source(str(item.audio_path), local_dur)
         self._suppress_editor_sync = False
         self._refresh_tag_diff()

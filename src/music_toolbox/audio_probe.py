@@ -183,6 +183,10 @@ def probe_remote_audio(
         flac_info.reported_br = reported_br
         return flac_info
 
+    ct_main = (content_type or "").split(";", 1)[0].strip().lower()
+    if ct_main in ("text/html", "application/json", "application/xml", "text/xml", "text/plain"):
+        raise ValueError(f"非音訊串流回應 ({ct_main})")
+
     ext = detect_audio_extension(header_bytes, url=url, content_type=content_type)
     return AudioQualityInfo(
         is_flac=False,

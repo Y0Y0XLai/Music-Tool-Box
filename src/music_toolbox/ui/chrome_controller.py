@@ -873,6 +873,7 @@ class _ChromeMixin:
                     cell = self.candidate_table.item(row, col)
                     if cell is not None:
                         cell.setForeground(muted)
+            self._apply_candidate_quality_cell(row, track, pal)
         self._retheme_batch_status_colors()
 
     def viewport_repaint_tables(self) -> None:

@@ -14,6 +14,7 @@ from ..config import get_app_root
 from ..formatting import format_speed
 from ..models import (
     AppSettings,
+    AudioQualityInfo,
     BatchItem,
     CloseBehavior,
     CoverArt,
@@ -103,6 +104,7 @@ class MainWindow(
         self._active_batch_idx: int | None = None
         self._gd_queue: list[GDQueueItem] = load_task_queue(path=self._tasks_path)
         self._original_meta: dict[str, str] = {}
+        self._probed_qualities: dict[tuple[int, str, str], AudioQualityInfo | None] = {}
 
         self._source_filter = "all"
         self._batch_filter = "all"

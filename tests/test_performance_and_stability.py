@@ -416,8 +416,8 @@ def test_audio_source_switcher_table_highlight_sync_and_cache_cleanup(tmp_path: 
         assert len(option_texts) == 2
         assert any("(JOOX)" in txt and "24-bit 無損" in txt for txt in option_texts)
         assert any("(網易雲)" in txt and "16-bit FLAC" in txt for txt in option_texts)
-        assert win.selection_note_label.isVisible() is True
-        assert "已自動擇優" in win.selection_note_label.text()
+        assert win.toast._banner.isVisible() is True
+        assert "已擇優為 JOOX" in win.toast._label.text()
         assert win.candidate_table.currentRow() == 1
 
         # Clicking the counterpart row in the table switches instantaneously without re-calling pipeline
@@ -429,7 +429,7 @@ def test_audio_source_switcher_table_highlight_sync_and_cache_cleanup(tmp_path: 
         assert "16-bit FLAC" in win.quality_badge.text()
         assert "(網易雲)" in win.quality_badge.text()
         assert win._preview_source == "https://cdn.invalid/ne.flac"
-        assert win.selection_note_label.isVisible() is False
+        assert not hasattr(win, "selection_note_label")
 
         # Switching back via integrated quality badge dropdown restores green hi_res state and table row 1
         jx_idx = next(
@@ -681,30 +681,109 @@ def test_toolbar_alignment_fixed_search_table_nowrap_skeleton_and_mode_isolation
         fm14 = QFontMetrics(f14)
         assert win.candidate_table.columnWidth(1) >= fm14.horizontalAdvance("網易雲") + 20
         assert win.candidate_table.columnWidth(2) >= fm14.horizontalAdvance("錄音室原版") + 20
+        assert win.candidate_table.columnWidth(3) >= fm14.horizontalAdvance("24-bit FLAC") + 20
         assert win.candidate_table.horizontalHeader().sectionResizeMode(0) == QHeaderView.ResizeMode.Interactive
         # Attempting to crush col 1 below its single-line minimum clamps back up
         min_src_w = win._cand_col_layout.min_width_for(1)
         win.candidate_table.setColumnWidth(1, 20)
         app.processEvents()
         assert win.candidate_table.columnWidth(1) >= min_src_w
-        # Widening song column 0 succeeds without shrinking col 1 or col 2 below minimum, and shrinking snaps right edge flush (zero blank gap)
+        # Widening song column 0 succeeds without shrinking col 1/2/3 below minimum, and shrinking snaps right edge flush (zero blank gap)
         w1_before = win.candidate_table.columnWidth(1)
         w2_before = win.candidate_table.columnWidth(2)
+        w3_before = win.candidate_table.columnWidth(3)
         win.candidate_table.setColumnWidth(0, 360)
         app.processEvents()
         assert win.candidate_table.columnWidth(0) == 360
         assert win.candidate_table.columnWidth(1) == w1_before
         assert win.candidate_table.columnWidth(2) == w2_before
+        assert win.candidate_table.columnWidth(3) == w3_before
         win.candidate_table.setColumnWidth(0, 180)
         app.processEvents()
         vp_w = win.candidate_table.viewport().width()
-        total_cols_w = sum(win.candidate_table.columnWidth(c) for c in range(3))
+        total_cols_w = sum(win.candidate_table.columnWidth(c) for c in range(win.candidate_table.columnCount()))
         assert total_cols_w >= vp_w, f"Trailing blank gap on right: total={total_cols_w} < vp={vp_w}"
-        assert total_cols_w == vp_w
-        # Shrinking rightmost column (版本) also snaps right edge flush without trailing blank space
-        win.candidate_table.setColumnWidth(2, win._cand_col_layout.min_width_for(2))
+        # At standard desktop width (all 4 single-line columns fit), shrinking col 0 or rightmost col 3 snaps right edge flush
+        win.resize(1360, 760)
         app.processEvents()
+        win.candidate_table.setColumnWidth(0, 180)
+        app.processEvents()
+        assert sum(win.candidate_table.columnWidth(c) for c in range(win.candidate_table.columnCount())) == win.candidate_table.viewport().width()
+        win.candidate_table.setColumnWidth(3, win._cand_col_layout.min_width_for(3))
+        app.processEvents()
+        assert sum(win.candidate_table.columnWidth(c) for c in range(win.candidate_table.columnCount())) == win.candidate_table.viewport().width()
+
+        # Candidate quality column starts as '—', fills probed tracks (24-bit / downgraded / unavailable), shows downgrade note, and hides cleanly in local mode
+        assert win.candidate_table.item(0, 3).text() == "—"
+        assert win.candidate_table.item(1, 3).text() == "—"
+        t1_probed = GDTrack(
+            id="1",
+            name="Starboy (Explicit)",
+            artists=["The Weeknd"],
+            album="Starboy",
+            pic_id="",
+            lyric_id="",
+            source="netease",
+            audio_url="https://example.invalid/ne.mp3",
+            quality=AudioQualityInfo(
+                is_flac=False,
+                total_bytes=9_000_000,
+                reported_br=320,
+                extension=".mp3",
+                downgraded_from_br=999,
+            ),
+        )
+        t2_failed = GDTrack(
+            id="2",
+            name="Starboy (Live)",
+            artists=["The Weeknd"],
+            album="Live",
+            pic_id="",
+            lyric_id="",
+            source="joox",
+            is_variant_penalized=True,
+            audio_url="",
+            quality=None,
+        )
+        title_y_before = win.title_edit.mapTo(win, QPoint(0, 0)).y()
+        win.apply_bundle_to_ui(
+            TrackBundle(
+                selected_track=t1_probed,
+                probed_counterparts=[t1_probed, t2_failed],
+                selection_note="網易雲 目標音質（24-bit 無損）無可用檔案，已自動降階為 MP3 · 8.6 MiB",
+            )
+        )
+        app.processEvents()
+        assert win.candidate_table.item(0, 3).text() == "320K MP3"
+        assert win.candidate_table.item(1, 3).text() == "無串流"
+        assert "已降階" in win.quality_badge.text()
+        assert win.toast._banner.isVisible() is True
+        assert "已降階" in win.toast._label.text()
+        # Floating toast + inline badge never shifts inspector form layout vertically
+        assert win.title_edit.mapTo(win, QPoint(0, 0)).y() == title_y_before
+        win.set_mode("local")
+        app.processEvents()
+        assert win.candidate_table.isColumnHidden(3) is True
         assert sum(win.candidate_table.columnWidth(c) for c in range(3)) == win.candidate_table.viewport().width()
+        win.set_mode("gd")
+        app.processEvents()
+        assert win.candidate_table.isColumnHidden(3) is False
+        assert win.candidate_table.item(0, 3).text() == "320K MP3"
+
+        # CloseConfirmDialog radio buttons and checkbox share identical left alignment
+        from music_toolbox.ui.dialogs import CloseConfirmDialog
+
+        close_dlg = CloseConfirmDialog(win._palette, parent=win)
+        close_dlg.show()
+        app.processEvents()
+        try:
+            x_prompt = close_dlg.prompt_label.mapTo(close_dlg, QPoint(0, 0)).x()
+            x_tray = close_dlg.tray_radio.mapTo(close_dlg, QPoint(0, 0)).x()
+            x_exit = close_dlg.exit_radio.mapTo(close_dlg, QPoint(0, 0)).x()
+            x_rem = close_dlg.remember_cb.mapTo(close_dlg, QPoint(0, 0)).x()
+            assert x_prompt == x_tray == x_exit == x_rem
+        finally:
+            close_dlg.close()
 
         # 4. Search loading skeleton shows on stack index 2 and restores cleanly on finish / abort
         blocker = threading.Event()

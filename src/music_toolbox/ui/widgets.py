@@ -566,19 +566,24 @@ class AutoFitTableColumns(QObject):
         cap = self._max_fit_widths.get(col, self._max_fit_w)
         return min(cap, max(56, max_w + self._extra_pad))
 
+    def _visible_cols(self) -> list[int]:
+        return [c for c in range(self._table.columnCount()) if not self._table.isColumnHidden(c)]
+
     def _flexible_right_cols(self, after_col: int) -> list[int]:
         return [
             c
             for c in range(after_col + 1, self._table.columnCount())
-            if c not in self._fixed_cols
+            if c not in self._fixed_cols and not self._table.isColumnHidden(c)
         ]
 
     def _snap_right_edge(self, *, changed_col: int | None = None) -> None:
         vp_w = self._table.viewport().width()
         if vp_w <= 0:
             return
-        n = self._table.columnCount()
-        total_w = sum(self._table.columnWidth(c) for c in range(n))
+        vis_cols = self._visible_cols()
+        if not vis_cols:
+            return
+        total_w = sum(self._table.columnWidth(c) for c in vis_cols)
         if total_w == vp_w:
             return
 
@@ -604,7 +609,7 @@ class AutoFitTableColumns(QObject):
                 candidates.append(self._stretch_col)
         else:
             candidates = [self._stretch_col] + [
-                c for c in range(n) if c != self._stretch_col and c not in self._fixed_cols
+                c for c in vis_cols if c != self._stretch_col and c not in self._fixed_cols
             ]
 
         for col in candidates:
@@ -626,8 +631,11 @@ class AutoFitTableColumns(QObject):
         self._internal_resize = True
         try:
             for col, fixed_w in self._fixed_cols.items():
-                self._table.setColumnWidth(col, fixed_w)
+                if not self._table.isColumnHidden(col):
+                    self._table.setColumnWidth(col, fixed_w)
             for col in self._fit_cols:
+                if self._table.isColumnHidden(col):
+                    continue
                 req = self._compute_col_min_width(col)
                 self._min_widths[col] = req
                 if self._table.columnWidth(col) < req or reset_stretch:
@@ -637,7 +645,7 @@ class AutoFitTableColumns(QObject):
             self._internal_resize = False
 
     def _on_section_resized(self, col: int, _old_size: int, new_size: int) -> None:
-        if self._internal_resize:
+        if self._internal_resize or self._table.isColumnHidden(col):
             return
         self._internal_resize = True
         try:
@@ -646,7 +654,7 @@ class AutoFitTableColumns(QObject):
                 self._table.setColumnWidth(col, floor_w)
             self._snap_right_edge(changed_col=col)
             vp_w = self._table.viewport().width()
-            total_w = sum(self._table.columnWidth(c) for c in range(self._table.columnCount()))
+            total_w = sum(self._table.columnWidth(c) for c in self._visible_cols())
             if col == self._stretch_col:
                 self._user_widened_stretch = vp_w > 0 and total_w > vp_w
         finally:
@@ -659,7 +667,7 @@ class AutoFitTableColumns(QObject):
                     self._internal_resize = True
                     try:
                         vp_w = self._table.viewport().width()
-                        total_w = sum(self._table.columnWidth(c) for c in range(self._table.columnCount()))
+                        total_w = sum(self._table.columnWidth(c) for c in self._visible_cols())
                         if not self._user_widened_stretch or total_w < vp_w:
                             self._snap_right_edge(changed_col=None)
                             if total_w <= vp_w:
@@ -792,15 +800,15 @@ class ToastManager(QObject):
         self._banner.installEventFilter(self)
 
         row = QHBoxLayout(self._banner)
-        row.setContentsMargins(12, 10, 16, 10)
-        row.setSpacing(12)
+        row.setContentsMargins(10, 8, 14, 8)
+        row.setSpacing(10)
         self._accent_bar = QFrame()
         self._accent_bar.setObjectName("ToastAccentBar")
-        self._accent_bar.setFixedSize(4, 20)
+        self._accent_bar.setFixedSize(3, 16)
         self._accent_bar.setProperty("toastLevel", "info")
         self._label = QLabel("")
         self._label.setWordWrap(True)
-        self._label.setMaximumWidth(340)
+        self._label.setMaximumWidth(320)
         row.addWidget(self._accent_bar)
         row.addWidget(self._label)
 
@@ -815,6 +823,14 @@ class ToastManager(QObject):
         set_widget_prop(self._banner, "toastLevel", level)
         set_widget_prop(self._accent_bar, "toastLevel", level)
         self._label.setText(message)
+        text_w = self._label.fontMetrics().horizontalAdvance(message)
+        max_w = max(220, min(380, self._host.width() - 80))
+        if "\n" not in message and text_w <= max_w:
+            self._label.setWordWrap(False)
+            self._label.setFixedWidth(text_w + 4)
+        else:
+            self._label.setWordWrap(True)
+            self._label.setFixedWidth(max_w)
         self._banner.adjustSize()
         self._reposition()
         self._banner.show()
@@ -1682,7 +1698,7 @@ class LyricOffsetSpinBox(SafeDoubleSpinBox):
         self.setKeyboardTracking(False)
         self.setFixedWidth(84)
         self.setAccessibleName("歌詞時間延遲（秒）")
-        self.setToolTip("歌詞時間延遲（正值延後、負值提前，每步 0.1s，可直接輸入）")
+        self.setToolTip("歌詞延遲（+延後 / -提前，步進 0.1s）")
         self.setValue(0.0)
 
     def textFromValue(self, value: float) -> str:
@@ -1847,7 +1863,7 @@ class SearchHistoryPopup(QFrame):
             rm_btn.setFixedSize(22, 22)
             rm_btn.setIcon(remove_icon)
             rm_btn.setIconSize(QSize(12, 12))
-            rm_btn.setToolTip("移除此筆紀錄")
+            rm_btn.setToolTip("移除")
             rm_btn.setAccessibleName(f"移除搜尋紀錄 {query}")
             rm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             rm_btn.clicked.connect(lambda _checked=False, q=query: self.query_removed.emit(q))

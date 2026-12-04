@@ -16,7 +16,7 @@ from ..lyrics_service import (
     shift_lddc_lyrics,
     shift_lrc_timestamps,
 )
-from ..models import CoverArt, GDTrack, LyricResult, LyricsStyle, TrackBundle
+from ..models import CoverArt, GDTrack, LyricResult, LyricsStyle, TrackBundle, gd_quality_label
 from ..tagger import load_cover_from_file, sanitize_filename
 from .dialogs import CoverLightboxDialog
 from .icons import make_icon
@@ -41,25 +41,23 @@ class _InspectorMixin:
 
         if apply_cover:
             self._set_cover(bundle.cover)
+        self._record_bundle_probed_qualities(bundle)
         self._populate_audio_source_switcher(bundle)
         self._refresh_quality_badge(bundle)
         note = bundle.selection_note.strip()
-        is_auto_switched = "已自動改選" in note
-        if is_auto_switched:
-            display_note = (
-                f"已自動擇優為 {t.source_label}，點擊上方音質列可切回原音源"
-                if self.quality_badge.has_dropdown
-                else note
-            )
-            show_note = True
-        else:
-            display_note = note
-            show_note = bool(note) and (
-                (bundle.local_quality is None and bundle.selected_track.quality is None)
-                or any(k in note for k in ("失敗", "警告", "錯誤", "未能", "找不到"))
-            )
-        self.selection_note_label.setText(display_note if show_note else "")
-        self.selection_note_label.setVisible(show_note)
+        if bundle.local_audio_path is None:
+            if "原音源" in note and "已自動改選" in note:
+                self.toast.show_toast(f"原音源無串流，已改選 {t.source_label}", level="warning")
+            elif "已自動改選" in note:
+                q_tag = f"（{t.quality.compact_label()}）" if t.quality is not None else ""
+                self.toast.show_toast(f"已擇優為 {t.source_label}{q_tag}", level="info")
+            elif t.quality is not None and t.quality.downgraded_from_br is not None:
+                self.toast.show_toast(
+                    f"{t.source_label} 原音質無檔，已降階為 {t.quality.compact_label()}",
+                    level="warning",
+                )
+            elif t.quality is None and note:
+                self.toast.show_toast(note, level="warning")
 
         self._populate_lyric_candidates(bundle.lyric_candidates, bundle.lyrics)
         self._highlight_lyric_line(None)
@@ -85,8 +83,9 @@ class _InspectorMixin:
         if q.is_24bit_lossless:
             detail = q.quality_label().replace("24-bit FLAC · ", "")
             return f"24-bit 無損 · {detail}{src_suffix}"
+        downgrade_suffix = " · 已降階" if q.downgraded_from_br is not None else ""
         strict_suffix = " · 需 24-bit" if (include_strict_hint and self.settings.effective_strict_24bit) else ""
-        return f"{q.quality_label()}{src_suffix}{strict_suffix}"
+        return f"{q.quality_label()}{downgrade_suffix}{src_suffix}{strict_suffix}"
 
     def _populate_audio_source_switcher(self, bundle: TrackBundle) -> None:
         playable = [
@@ -123,8 +122,11 @@ class _InspectorMixin:
         if not isinstance(chosen, GDTrack):
             return
         self._current_bundle.selected_track = chosen
-        self.selection_note_label.setText("")
-        self.selection_note_label.setVisible(False)
+        if chosen.quality is not None and chosen.quality.downgraded_from_br is not None:
+            self.toast.show_toast(
+                f"{chosen.source_label} 原音質無檔，已降階為 {chosen.quality.compact_label()}",
+                level="warning",
+            )
         self._refresh_quality_badge(self._current_bundle)
         dur = chosen.quality.duration_sec if chosen.quality else None
         self._update_preview_source(chosen.audio_url or "", dur)
@@ -175,6 +177,7 @@ class _InspectorMixin:
         self.tag_diff_label.setVisible(bool(diffs))
 
     def _refresh_quality_badge(self, bundle: TrackBundle) -> None:
+        tip_parts: list[str] = []
         if bundle.local_quality is not None:
             q = bundle.local_quality
             state = "hi_res" if q.is_24bit_lossless else "standard"
@@ -183,11 +186,13 @@ class _InspectorMixin:
             q = bundle.selected_track.quality
             state = "neutral" if q is None else ("hi_res" if q.is_24bit_lossless else "standard")
             self.quality_badge.setText(self._format_gd_quality_text(bundle.selected_track))
+            if q is not None and q.downgraded_from_br is not None:
+                orig_lbl = gd_quality_label(q.downgraded_from_br, short=True)
+                tip_parts.append(f"原音質（{orig_lbl}）無檔已降階")
+            if self.quality_badge.has_dropdown:
+                tip_parts.append("點擊切換音源")
 
-        tip = self.quality_badge.text()
-        if self.quality_badge.has_dropdown:
-            tip = f"{tip}（點擊切換已探測音源）"
-        self.quality_badge.setToolTip(tip)
+        self.quality_badge.setToolTip(" · ".join(tip_parts))
         self._set_widget_prop(self.quality_badge, "qualityState", state)
         self._update_export_enabled()
 

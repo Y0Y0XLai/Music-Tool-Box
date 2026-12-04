@@ -1475,12 +1475,20 @@ QFrame#SettingsRowLast {{
     border-bottom: none;
 }}
 
-/* --- Toast & Command Palette --- */
-QFrame#ToastBanner {{
-    background-color: {pal.card};
+/* --- ToolTip, Toast & Command Palette --- */
+QToolTip {{
+    background-color: {popup_bg};
     color: {pal.text};
-    border: 1px solid {pal.border};
-    border-radius: {r_lg}px;
+    border: 1px solid {popup_border};
+    border-radius: {r_md}px;
+    padding: 5px 9px;
+    font-size: {fs}px;
+}}
+QFrame#ToastBanner {{
+    background-color: {popup_bg};
+    color: {pal.text};
+    border: 1px solid {popup_border};
+    border-radius: {r_md}px;
 }}
 QFrame#ToastAccentBar {{
     background-color: {accent};
@@ -1614,11 +1622,14 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
 }}
 QCheckBox {{
     background-color: transparent;
+    color: {pal.text};
     spacing: 8px;
+    min-height: 22px;
+    padding: 2px 0px;
 }}
 QCheckBox::indicator, QTableWidget::indicator {{
-    width: 16px;
-    height: 16px;
+    width: 14px;
+    height: 14px;
     border-radius: {r_sm}px;
     border: 1px solid {pal.border};
     background-color: {pal.card};
@@ -1639,11 +1650,13 @@ QRadioButton {{
     background-color: transparent;
     color: {pal.text};
     spacing: 8px;
+    min-height: 22px;
+    padding: 2px 0px;
 }}
 QRadioButton::indicator {{
-    width: 16px;
-    height: 16px;
-    border-radius: {r_md}px;
+    width: 14px;
+    height: 14px;
+    border-radius: 8px;
     border: 1px solid {pal.border};
     background-color: {pal.card};
 }}
