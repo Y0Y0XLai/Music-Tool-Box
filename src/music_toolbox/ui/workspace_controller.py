@@ -553,7 +553,7 @@ class _WorkspaceMixin:
             self._load_candidate_bundle(self._current_bundle.selected_track)
         elif self._current_bundle is not None:
             self._refresh_quality_badge(self._current_bundle)
-        self.toast.show_toast(f"已切換 GD 目標音質：{gd_quality_label(br)}")
+        self.toast.show_toast(f"目標音質已切換為 {gd_quality_label(br, short=True)}")
 
     def _open_settings(self, _checked: bool = False, category_index: int = 0) -> None:
         cover_accent = (

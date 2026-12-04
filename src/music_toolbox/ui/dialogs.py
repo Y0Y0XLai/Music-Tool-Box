@@ -494,7 +494,7 @@ class GDCustomSourceDialog(ThemedDialog):
 
         body = QWidget()
         vbox = QVBoxLayout(body)
-        vbox.setContentsMargins(20, 20, 20, 16)
+        vbox.setContentsMargins(24, 20, 24, 16)
         vbox.setSpacing(14)
 
         active_set = {
@@ -511,41 +511,42 @@ class GDCustomSourceDialog(ThemedDialog):
 
         self._source_checks: dict[str, QCheckBox] = {}
 
-        stable_hdr = QLabel("目前公開可用音源")
-        stable_hdr.setObjectName("SectionHeader")
-        vbox.addWidget(stable_hdr)
+        source_grid = QGridLayout()
+        source_grid.setContentsMargins(0, 0, 0, 0)
+        source_grid.setHorizontalSpacing(16)
+        source_grid.setVerticalSpacing(6)
+        for col in range(3):
+            source_grid.setColumnStretch(col, 1)
 
-        stable_grid = QGridLayout()
-        stable_grid.setContentsMargins(0, 0, 0, 0)
-        stable_grid.setHorizontalSpacing(16)
-        stable_grid.setVerticalSpacing(8)
+        stable_hdr = QLabel("目前公開可用音源", body)
+        stable_hdr.setObjectName("SectionHeader")
+        source_grid.addWidget(stable_hdr, 0, 0, 1, 3)
+
         stable_items = [(sid, lbl) for sid, lbl, is_stable in GD_SOURCE_CATALOG if is_stable]
         for idx, (sid, lbl) in enumerate(stable_items):
-            cb = QCheckBox(f"{lbl} ({sid})" if lbl.lower() != sid else lbl)
+            cb = QCheckBox(f"{lbl} ({sid})" if lbl.lower() != sid else lbl, body)
             cb.setChecked(sid in active_set)
             cb.toggled.connect(self._update_ok_enabled)
             self._source_checks[sid] = cb
-            stable_grid.addWidget(cb, idx // 3, idx % 3)
-        vbox.addLayout(stable_grid)
+            source_grid.addWidget(cb, 1 + idx // 3, idx % 3)
 
-        other_hdr = QLabel("其他 GD 音源（依 GD 公開 API 動態開放）")
+        other_row_start = 1 + (len(stable_items) + 2) // 3
+        other_hdr = QLabel("其他音源（動態開放）", body)
         other_hdr.setObjectName("SectionHeader")
-        vbox.addWidget(other_hdr)
+        other_hdr.setContentsMargins(0, 8, 0, 0)
+        source_grid.addWidget(other_hdr, other_row_start, 0, 1, 3)
 
-        other_grid = QGridLayout()
-        other_grid.setContentsMargins(0, 0, 0, 0)
-        other_grid.setHorizontalSpacing(16)
-        other_grid.setVerticalSpacing(8)
         other_items = [(sid, lbl) for sid, lbl, is_stable in GD_SOURCE_CATALOG if not is_stable]
         for idx, (sid, lbl) in enumerate(other_items):
-            cb = QCheckBox(f"{lbl} ({sid})" if lbl.lower() != sid else lbl)
+            cb = QCheckBox(f"{lbl} ({sid})" if lbl.lower() != sid else lbl, body)
             cb.setChecked(sid in active_set)
             cb.toggled.connect(self._update_ok_enabled)
             self._source_checks[sid] = cb
-            other_grid.addWidget(cb, idx // 3, idx % 3)
-        vbox.addLayout(other_grid)
+            source_grid.addWidget(cb, other_row_start + 1 + idx // 3, idx % 3)
 
-        extra_hdr = QLabel("其他來源代碼（選填，逗號分隔）")
+        vbox.addLayout(source_grid)
+
+        extra_hdr = QLabel("自訂來源代碼（選填，逗號分隔）", body)
         extra_hdr.setObjectName("SectionHeader")
         vbox.addWidget(extra_hdr)
 

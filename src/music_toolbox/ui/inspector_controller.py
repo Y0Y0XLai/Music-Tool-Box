@@ -357,7 +357,7 @@ class _InspectorMixin:
             if cb is not None:
                 cb.setText(self._preview_source)
             self.status_label.setText("已複製試聽連結（含時效性，可貼到瀏覽器或 VLC）")
-            self.toast.show_toast("已複製試聽連結（可貼到瀏覽器或 VLC）", level="info")
+            self.toast.show_toast("已複製試聽連結", level="info")
 
     # --- Cover & Lyrics ---
 

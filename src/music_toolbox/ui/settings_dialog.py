@@ -10,7 +10,6 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QButtonGroup,
     QDialog,
-    QDialogButtonBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -190,7 +189,7 @@ class SettingsDialog(ThemedDialog):
         self._switches.append(self.local_overwrite_cb)
 
         self.conflict_policy_combo = SafeComboBox()
-        self.conflict_policy_combo.setMinimumWidth(220)
+        self.conflict_policy_combo.setFixedWidth(240)
         self.conflict_policy_combo.setAccessibleName("同名檔案處理方式")
         for pol in FileConflictPolicy:
             self.conflict_policy_combo.addItem(pol.label, pol)
@@ -199,7 +198,7 @@ class SettingsDialog(ThemedDialog):
             self.conflict_policy_combo.setCurrentIndex(pol_idx)
 
         self.close_behavior_combo = SafeComboBox()
-        self.close_behavior_combo.setMinimumWidth(220)
+        self.close_behavior_combo.setFixedWidth(240)
         self.close_behavior_combo.setAccessibleName("關閉視窗行為")
         for cb in CloseBehavior:
             self.close_behavior_combo.addItem(cb.label, cb)
@@ -274,7 +273,7 @@ class SettingsDialog(ThemedDialog):
         gd_src_col.addWidget(self.gd_custom_sources_label)
 
         self.gd_quality_combo = SafeComboBox()
-        self.gd_quality_combo.setMinimumWidth(200)
+        self.gd_quality_combo.setFixedWidth(240)
         self.gd_quality_combo.setAccessibleName("GD 目標音質")
         for br_val, full_lbl, _short_lbl in GD_QUALITY_OPTIONS:
             self.gd_quality_combo.addItem(full_lbl, br_val)
@@ -310,7 +309,7 @@ class SettingsDialog(ThemedDialog):
         self.lyrics_style_combo.currentIndexChanged.connect(self._sync_ms_digits_enabled)
 
         self.ms_digits_combo = SafeComboBox()
-        self.ms_digits_combo.setMinimumWidth(220)
+        self.ms_digits_combo.setFixedWidth(240)
         self.ms_digits_combo.setAccessibleName("歌詞毫秒位數")
         self.ms_digits_combo.addItem("3 位數 (mm:ss.xxx)", 3)
         self.ms_digits_combo.addItem("2 位數 (mm:ss.xx)", 2)
@@ -330,7 +329,7 @@ class SettingsDialog(ThemedDialog):
         self._switches.append(self.export_sidecar_lrc_cb)
 
         self.theme_combo = SafeComboBox()
-        self.theme_combo.setMinimumWidth(220)
+        self.theme_combo.setFixedWidth(240)
         self.theme_combo.setAccessibleName("外觀主題")
         for tid, label, _m, _p in UNIFIED_THEME_OPTIONS:
             self.theme_combo.addItem(label, tid)
@@ -351,7 +350,7 @@ class SettingsDialog(ThemedDialog):
         self._switches.append(self.adaptive_accent_cb)
 
         self.font_size_combo = SafeComboBox()
-        self.font_size_combo.setMinimumWidth(220)
+        self.font_size_combo.setFixedWidth(240)
         self.font_size_combo.setAccessibleName("介面字級")
         self.font_size_combo.addItem("標準（12px）", 12)
         self.font_size_combo.addItem("舒適（14px）", 14)
@@ -360,7 +359,7 @@ class SettingsDialog(ThemedDialog):
             self.font_size_combo.setCurrentIndex(fs_idx)
 
         self.github_repo_edit = QLineEdit(settings.github_repo)
-        self.github_repo_edit.setMinimumWidth(240)
+        self.github_repo_edit.setFixedWidth(240)
         self.github_repo_edit.setPlaceholderText(DEFAULT_GITHUB_REPO)
         self.github_repo_edit.setAccessibleName("GitHub 更新來源儲存庫")
 
@@ -404,7 +403,7 @@ class SettingsDialog(ThemedDialog):
                     ],
                 ),
                 (
-                    "視窗與托盤",
+                    "視窗與系統匣",
                     [
                         (p0_r5, "關閉 視窗 系統匣 托盤 最小化 退出 詢問 提示"),
                         (p0_r6, "通知 完成 提示"),
@@ -417,13 +416,9 @@ class SettingsDialog(ThemedDialog):
         p1_r0 = _build_setting_row(
             "預設搜尋音源",
             gd_src_wrap,
-            description="可維持雙源擇優，或點「自訂...」勾選 B 站／Qobuz 等其他 GD 音源",
+            description="預設查詢 JOOX 與網易雲，亦可自訂其他音源",
         )
-        p1_r_q = _build_setting_row(
-            "GD 目標音質",
-            self.gd_quality_combo,
-            description="對應 GD API 128K / 192K / 320K / 16-bit / 24-bit 音質檔位",
-        )
+        p1_r_q = _build_setting_row("目標音質", self.gd_quality_combo)
         p1_r1 = _build_setting_row("僅限下載 24-bit 無損 FLAC", self.strict_24bit_cb, is_last=True)
         p1_r2 = _build_setting_row(
             "GD API 最小請求間隔",
@@ -553,7 +548,7 @@ class SettingsDialog(ThemedDialog):
         p5_r1 = _build_setting_row(
             f"Music Toolbox v{APP_VERSION}",
             icon_preview,
-            description="單檔化桌面音訊下載與標籤整合工具",
+            description="桌面音訊下載與標籤歌詞整合工具",
         )
         p5_r2 = _build_setting_row("檢查最新版本", p5_r2_ctrl)
         p5_r3 = _build_setting_row("啟動時自動檢查更新", self.check_update_startup_cb)
@@ -581,13 +576,13 @@ class SettingsDialog(ThemedDialog):
         p5_r_cache = _build_setting_row(
             "清理暫存與快取",
             p5_cache_ctrl,
-            description="清除暫存圖示與歌詞快取，不影響設定、佇列與已輸出音檔",
+            description="僅清除暫存圖示與歌詞快取，不影響設定與音檔",
             is_last=True,
         )
         p5_r5 = _build_setting_row(
             "資料來源與授權",
             QLabel("GPL-3.0"),
-            description="GD音樂台（CC BY-NC 4.0）· LDDC（GPL-3.0）· MusicTag",
+            description="GD Studio API（CC BY-NC 4.0）· LDDC（GPL-3.0）· mutagen",
             is_last=True,
         )
         self._add_category(
@@ -627,23 +622,21 @@ class SettingsDialog(ThemedDialog):
         body.addWidget(self.page_stack, 1)
         outer.addLayout(body, 1)
 
-        # Bottom dialog footer with Save / Cancel (appearance updates apply immediately)
+        # Bottom dialog footer with unified order: [取消] on left, primary [儲存設定] on right
         footer = QFrame()
         footer.setObjectName("StatusBar")
         f_row = QHBoxLayout(footer)
         f_row.setContentsMargins(16, 12, 16, 12)
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        save_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
-        save_btn.setText("儲存設定")
-        save_btn.setObjectName("PrimaryButton")
-        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
-
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
+        f_row.setSpacing(8)
+        self.cancel_btn = QPushButton("取消")
+        self.cancel_btn.clicked.connect(self.reject)
+        self.save_btn = QPushButton("儲存設定")
+        self.save_btn.setObjectName("PrimaryButton")
+        self.save_btn.setDefault(True)
+        self.save_btn.clicked.connect(self.accept)
         f_row.addStretch(1)
-        f_row.addWidget(buttons)
+        f_row.addWidget(self.cancel_btn)
+        f_row.addWidget(self.save_btn)
         outer.addWidget(footer)
 
         self._connect_change_signals()

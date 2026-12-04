@@ -41,7 +41,20 @@ excludes = [
     "_pytest",
     "tkinter",
     "pydoc",
+    "pydoc_data",
     "doctest",
+    "unittest",
+    "pdb",
+    "xmlrpc",
+    "ftplib",
+    "imaplib",
+    "poplib",
+    "smtplib",
+    "telnetlib",
+    "idlelib",
+    "curses",
+    "ensurepip",
+    "venv",
     "pygments",
     "setuptools",
     "pkg_resources",
@@ -99,6 +112,7 @@ _DROP_BINARY_FRAGMENTS = (
     "qtga.dll",
     "qwbmp.dll",
     "qtuiotouchplugin.dll",
+    "qmodernwindowsstyle.dll",
     "_avif",
     "_imagingft",
     "_imagingcms",
@@ -114,7 +128,7 @@ def _keep_binary(entry: tuple) -> bool:
 def _keep_data(entry: tuple) -> bool:
     norm = entry[0].replace("\\", "/").lower()
     if "pyside6/translations/" in norm and norm.endswith(".qm"):
-        return ("_zh_tw.qm" in norm) or ("_zh_cn.qm" in norm)
+        return "_zh_tw.qm" in norm
     return True
 
 

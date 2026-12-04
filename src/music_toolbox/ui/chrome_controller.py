@@ -753,9 +753,9 @@ class _ChromeMixin:
         self._refresh_status_pills()
         self._refresh_icons(self._palette)
         if new_val and switched_to_999:
-            self.toast.show_toast("已開啟「24-bit 無損鎖定」，並同步切換 GD 音質為 24-bit 無損")
+            self.toast.show_toast("已開啟 24-bit 鎖定，並切換為 24-bit 無損")
         else:
-            self.toast.show_toast("已開啟「24-bit 無損鎖定」" if new_val else "已關閉「24-bit 無損鎖定」")
+            self.toast.show_toast("已開啟 24-bit 鎖定" if new_val else "已關閉 24-bit 鎖定")
 
     def _refresh_status_pills(self) -> None:
         self.status_24bit_pill.setText("24-bit 鎖定")

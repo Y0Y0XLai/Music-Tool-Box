@@ -619,7 +619,7 @@ QDialog {{
     background-color: {pal.bg};
     color: {pal.text};
 }}
-QStackedWidget#ToolbarStack, QWidget#ToolbarPage, QWidget#TransparentWrap, QDialogButtonBox {{
+QStackedWidget#ToolbarStack, QWidget#ToolbarPage, QWidget#TransparentWrap {{
     background-color: transparent;
 }}
 

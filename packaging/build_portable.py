@@ -59,6 +59,12 @@ def build_portable(
     zip_path = DIST_ROOT / zip_name
     sha_path = DIST_ROOT / f"{zip_name}.sha256"
 
+    # Prune stale older portable archives in dist/ so only the freshly built version remains
+    if DIST_ROOT.is_dir():
+        for stale in DIST_ROOT.glob("MusicToolbox-v*-win64-portable.zip*"):
+            if stale.name not in (zip_path.name, sha_path.name):
+                stale.unlink(missing_ok=True)
+
     with ZipFile(zip_path, "w", compression=ZIP_DEFLATED, compresslevel=9) as zf:
         for file_path in sorted(BUNDLE_DIR.rglob("*")):
             if not file_path.is_file():

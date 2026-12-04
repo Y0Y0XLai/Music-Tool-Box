@@ -463,7 +463,7 @@ class MainWindow(
             if on_status is not None:
                 on_status(msg)
             if not silent:
-                self.toast.show_toast("請先至「設定 → 關於」填寫 GitHub 儲存庫（owner/repo）", level="info")
+                self.toast.show_toast("請先於「設定 → 關於」設定更新儲存庫", level="info")
             return
 
         def _on_checked(res: Any) -> None:
@@ -480,7 +480,12 @@ class MainWindow(
                 if not silent:
                     self._open_latest_update_dialog()
                 elif rel.version != self.settings.skipped_update_version:
-                    self.toast.show_toast(f"發現新版本 v{rel.version}，可於右下角點擊更新", level="info")
+                    self.toast.show_toast(
+                        f"發現新版本 v{rel.version}，點擊立即更新",
+                        level="info",
+                        duration_ms=6000,
+                        on_click=self._open_latest_update_dialog,
+                    )
             elif not silent:
                 self.toast.show_toast(msg, level="info")
 

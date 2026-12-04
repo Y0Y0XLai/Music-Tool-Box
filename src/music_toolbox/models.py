@@ -366,7 +366,7 @@ class AppSettings:
     inspector_width: int = 520
     search_history: list[str] = field(default_factory=list)
     github_repo: str = ""
-    check_update_on_startup: bool = False
+    check_update_on_startup: bool = True
     skipped_update_version: str = ""
 
     @property

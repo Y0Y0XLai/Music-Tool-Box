@@ -812,14 +812,27 @@ class ToastManager(QObject):
         row.addWidget(self._accent_bar)
         row.addWidget(self._label)
 
+        self._on_click: Callable[[], None] | None = None
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
-        self._timer.timeout.connect(self._banner.hide)
+        self._timer.timeout.connect(self._hide_toast)
 
         host.installEventFilter(self)
 
-    def show_toast(self, message: str, *, level: str = "info", duration_ms: int = 3200) -> None:
+    def _hide_toast(self) -> None:
+        self._on_click = None
+        self._banner.hide()
+
+    def show_toast(
+        self,
+        message: str,
+        *,
+        level: str = "info",
+        duration_ms: int = 3200,
+        on_click: Callable[[], None] | None = None,
+    ) -> None:
         self._timer.stop()
+        self._on_click = on_click
         set_widget_prop(self._banner, "toastLevel", level)
         set_widget_prop(self._accent_bar, "toastLevel", level)
         self._label.setText(message)
@@ -844,7 +857,7 @@ class ToastManager(QObject):
         bw = self._banner.width()
         bh = self._banner.height()
         x = max(16, hw - bw - 16)
-        y = max(12, hh - bh - 96)
+        y = max(12, hh - bh - 92)
         self._banner.move(QPoint(x, y))
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
@@ -853,7 +866,11 @@ class ToastManager(QObject):
                 self._reposition()
         elif watched is self._banner and event.type() == QEvent.Type.MouseButtonPress:
             self._timer.stop()
+            cb = self._on_click
+            self._on_click = None
             self._banner.hide()
+            if cb is not None:
+                cb()
             return True
         return super().eventFilter(watched, event)
 

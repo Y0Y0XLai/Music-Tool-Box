@@ -18,7 +18,7 @@ from PIL import Image
 from PySide6.QtCore import QPoint, QSize, Qt
 from PySide6.QtGui import QImage, QPalette
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialogButtonBox
+from PySide6.QtWidgets import QApplication
 
 from music_toolbox.config import get_resource_path, load_settings, save_settings
 from music_toolbox.models import (
@@ -607,12 +607,8 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     assert win.lyric_combo.height() == win.lyric_offset_spin.height() == 28
     assert win.lyric_style_combo.height() == win.refetch_lyrics_btn.height() == win.save_lyrics_btn.height() == 28
     assert win.queue_add_btn.height() == win.export_btn.height() == 32
-    dlg_box = dlg.findChild(QDialogButtonBox)
-    assert dlg_box is not None
-    assert dlg_box.button(QDialogButtonBox.StandardButton.Apply) is None
-    save_btn = dlg_box.button(QDialogButtonBox.StandardButton.Ok)
-    cancel_btn = dlg_box.button(QDialogButtonBox.StandardButton.Cancel)
-    assert save_btn.height() == cancel_btn.height() == 32
+    assert dlg.save_btn.height() == dlg.cancel_btn.height() == 32
+    assert dlg.cancel_btn.x() < dlg.save_btn.x()
     assert dlg.theme_combo.height() == dlg.font_size_combo.height() == dlg.interval_spin.height() == 32
     assert len(dlg._nav_icon_names) == len(set(dlg._nav_icon_names)) == 6
     dlg.close()
@@ -855,12 +851,18 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     win.apply_sidebar_filter("all")
     assert win.candidate_table.isRowHidden(1) is False
 
-    # Toast clears both StatusBar and InspectorFooter without overlapping primary CTA
-    win.toast.show_toast("Test toast")
+    # Toast clears both StatusBar and InspectorFooter without overlapping primary CTA, and invokes on_click once
+    assert AppSettings().check_update_on_startup is True
+    clicked_toast: list[bool] = []
+    win.toast.show_toast("發現新版本 v9.9.9，點擊立即更新", on_click=lambda: clicked_toast.append(True))
     app.processEvents()
     assert win.toast._banner.isVisible() is True
     footer_top_y = win.inspector_footer.mapTo(win, QPoint(0, 0)).y()
     assert win.toast._banner.geometry().bottom() < footer_top_y
+    QTest.mouseClick(win.toast._banner, Qt.MouseButton.LeftButton)
+    app.processEvents()
+    assert clicked_toast == [True]
+    assert win.toast._banner.isVisible() is False
 
     # View toggle hides/restores right inspector drawer in gd/local/batch
     assert win.view_toggle_btn.isVisible() is True
