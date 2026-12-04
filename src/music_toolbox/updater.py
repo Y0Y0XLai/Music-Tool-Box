@@ -156,7 +156,7 @@ def check_for_updates(
     api_url = f"https://api.github.com/repos/{cleaned}/releases/latest"
     headers = {
         "Accept": "application/vnd.github+json",
-        "User-Agent": f"MusicToolBox/{current_version}",
+        "User-Agent": f"MusicToolbox/{current_version}",
     }
 
     owns_client = client is None
@@ -227,7 +227,7 @@ def download_update_asset(
     last_emit = [0.0]
 
     try:
-        headers = {"User-Agent": f"MusicToolBox/{APP_VERSION}"}
+        headers = {"User-Agent": f"MusicToolbox/{APP_VERSION}"}
         with http.stream("GET", release.asset_url, headers=headers) as resp:
             resp.raise_for_status()
             total_hdr = resp.headers.get("Content-Length", "")
@@ -394,7 +394,7 @@ def build_windows_restart_script(
 
 def _locate_payload_root(extract_root: Path, *, frozen_mode: bool) -> Path:
     if frozen_mode:
-        exe_hits = list(extract_root.rglob("MusicToolBox.exe"))
+        exe_hits = [p for p in extract_root.rglob("*.exe") if p.name.lower() == "musictoolbox.exe"]
         if exe_hits:
             return exe_hits[0].parent
     else:
@@ -442,7 +442,7 @@ def install_update_and_restart(
             payload_root = _locate_payload_root(extract_dir, frozen_mode=frozen_flag)
             if not frozen_flag:
                 has_src = (payload_root / "src" / "music_toolbox").is_dir()
-                has_exe = (payload_root / "MusicToolBox.exe").is_file()
+                has_exe = any(p.name.lower() == "musictoolbox.exe" for p in payload_root.iterdir() if p.is_file())
                 if has_exe and not has_src:
                     raise ValueError(
                         "偵測到免安裝執行檔封包，無法直接覆寫原始碼開發目錄；請改用 git pull 更新，或前往 GitHub Releases 下載可攜版。"
@@ -452,13 +452,17 @@ def install_update_and_restart(
                 raise ValueError("目前為原始碼開發模式，請前往 GitHub Releases 下載可攜版或使用 git pull 更新。")
             payload_root = extract_dir / "payload"
             payload_root.mkdir(parents=True, exist_ok=True)
-            dest_exe = payload_root / "MusicToolBox.exe"
+            dest_exe = payload_root / "MusicToolbox.exe"
             dest_exe.write_bytes(package_path.read_bytes())
         else:
             raise ValueError(f"不支援的更新套件格式: {low}")
 
         if frozen_flag:
-            relaunch_exe = Path(sys.executable) if getattr(sys, "frozen", False) else (app_root / "MusicToolBox.exe")
+            payload_exe = next(
+                (p.name for p in payload_root.iterdir() if p.is_file() and p.name.lower() == "musictoolbox.exe"),
+                "MusicToolbox.exe",
+            )
+            relaunch_exe = app_root / payload_exe
             relaunch_args: list[str] = []
         else:
             venv_pythonw = app_root / ".venv" / "Scripts" / "pythonw.exe"

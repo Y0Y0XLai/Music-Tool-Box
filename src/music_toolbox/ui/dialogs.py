@@ -1,4 +1,4 @@
-"""Secondary modal dialogs: CoverLightboxDialog, UpdateDialog, and CloseConfirmDialog."""
+"""Secondary modal dialogs: CoverLightboxDialog, UpdateDialog, CloseConfirmDialog, and GDCustomSourceDialog."""
 
 from __future__ import annotations
 
@@ -12,10 +12,11 @@ from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
-    QDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
@@ -26,11 +27,17 @@ from PySide6.QtWidgets import (
 
 from ..config import get_app_root
 from ..formatting import format_bytes, format_speed
-from ..models import CloseBehavior, CoverArt
+from ..models import (
+    GD_QUALITY_OPTIONS,
+    GD_SOURCE_CATALOG,
+    CloseBehavior,
+    CoverArt,
+    normalize_gd_source_id,
+)
 from ..updater import APP_VERSION, ReleaseInfo, download_update_asset, install_update_and_restart
 from .icons import make_pixmap
 from .theme import ThemePalette
-from .win_chrome import apply_windows_titlebar_theme
+from .widgets import SafeComboBox, ThemedDialog
 from .workers import TaskWorker
 
 
@@ -65,7 +72,7 @@ def _rounded_large_cover(pix: QPixmap, max_side: int = 384, radius: int = 12) ->
     return out
 
 
-class CoverLightboxDialog(QDialog):
+class CoverLightboxDialog(ThemedDialog):
     """Modal preview lightbox for full-size album cover inspection, download, and replacement."""
 
     def __init__(
@@ -77,8 +84,7 @@ class CoverLightboxDialog(QDialog):
         on_replace: Callable[[], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(parent)
-        self._palette = palette
+        super().__init__(palette, parent)
         self._on_download = on_download
         self._on_replace = on_replace
         self.setWindowTitle("專輯封面檢視")
@@ -141,16 +147,6 @@ class CoverLightboxDialog(QDialog):
         foot.addWidget(close_btn)
         root.addWidget(footer)
 
-    def showEvent(self, event: Any) -> None:
-        super().showEvent(event)
-        apply_windows_titlebar_theme(
-            self,
-            is_dark=self._palette.is_dark,
-            caption_hex=self._palette.chrome,
-            text_hex=self._palette.text,
-            border_hex=self._palette.hairline,
-        )
-
     def _handle_download(self) -> None:
         if self._on_download is not None:
             self._on_download()
@@ -161,7 +157,7 @@ class CoverLightboxDialog(QDialog):
             self._on_replace()
 
 
-class UpdateDialog(QDialog):
+class UpdateDialog(ThemedDialog):
     """Software update dialog with SHA-256 verification, progress bar, and auto-restart."""
 
     def __init__(
@@ -176,9 +172,8 @@ class UpdateDialog(QDialog):
         on_restart_requested: Callable[[], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(parent)
+        super().__init__(palette, parent)
         self.release = release
-        self._palette = palette
         self._current_version = current_version
         self._app_root = app_root or get_app_root()
         self._is_frozen = bool(getattr(sys, "frozen", False)) if is_frozen is None else bool(is_frozen)
@@ -283,16 +278,6 @@ class UpdateDialog(QDialog):
         foot.addWidget(self.later_btn)
         foot.addWidget(self.install_btn)
         root.addWidget(footer)
-
-    def showEvent(self, event: Any) -> None:
-        super().showEvent(event)
-        apply_windows_titlebar_theme(
-            self,
-            is_dark=self._palette.is_dark,
-            caption_hex=self._palette.chrome,
-            text_hex=self._palette.text,
-            border_hex=self._palette.hairline,
-        )
 
     def _handle_skip(self) -> None:
         if self._on_skip is not None:
@@ -405,7 +390,7 @@ class UpdateDialog(QDialog):
         super().closeEvent(event)
 
 
-class CloseConfirmDialog(QDialog):
+class CloseConfirmDialog(ThemedDialog):
     """Standard desktop close confirmation dialog (minimize to tray vs exit + don't ask again)."""
 
     def __init__(
@@ -417,8 +402,7 @@ class CloseConfirmDialog(QDialog):
         default_behavior: CloseBehavior = CloseBehavior.MINIMIZE_TO_TRAY,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(parent)
-        self._palette = palette
+        super().__init__(palette, parent)
         self._show_remember = bool(show_remember)
         self.setWindowTitle("關閉提示")
         self.setMinimumWidth(360)
@@ -477,16 +461,6 @@ class CloseConfirmDialog(QDialog):
         foot.addWidget(self.ok_btn)
         root.addWidget(footer)
 
-    def showEvent(self, event: Any) -> None:
-        super().showEvent(event)
-        apply_windows_titlebar_theme(
-            self,
-            is_dark=self._palette.is_dark,
-            caption_hex=self._palette.chrome,
-            text_hex=self._palette.text,
-            border_hex=self._palette.hairline,
-        )
-
     @property
     def selected_behavior(self) -> CloseBehavior:
         return CloseBehavior.EXIT if self.exit_radio.isChecked() else CloseBehavior.MINIMIZE_TO_TRAY
@@ -494,3 +468,161 @@ class CloseConfirmDialog(QDialog):
     @property
     def remember_choice(self) -> bool:
         return bool(self._show_remember and self.remember_cb.isChecked())
+
+
+class GDCustomSourceDialog(ThemedDialog):
+    """Modal dialog for picking custom GD Studio API music sources and target audio quality."""
+
+    def __init__(
+        self,
+        custom_sources: list[str],
+        audio_br: int,
+        palette: ThemePalette,
+        *,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(palette, parent)
+        self.setWindowTitle("自訂 GD 搜尋音源與音質")
+        self.setMinimumWidth(460)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        body = QWidget()
+        vbox = QVBoxLayout(body)
+        vbox.setContentsMargins(20, 20, 20, 16)
+        vbox.setSpacing(14)
+
+        active_set = {
+            sid
+            for sid in (normalize_gd_source_id(s) for s in custom_sources)
+            if sid
+        }
+        known_ids = {sid for sid, _, _ in GD_SOURCE_CATALOG}
+        extra_ids = [
+            sid
+            for sid in (normalize_gd_source_id(s) for s in custom_sources)
+            if sid and sid not in known_ids
+        ]
+
+        self._source_checks: dict[str, QCheckBox] = {}
+
+        stable_hdr = QLabel("目前公開可用音源")
+        stable_hdr.setObjectName("SectionHeader")
+        vbox.addWidget(stable_hdr)
+
+        stable_grid = QGridLayout()
+        stable_grid.setContentsMargins(0, 0, 0, 0)
+        stable_grid.setHorizontalSpacing(16)
+        stable_grid.setVerticalSpacing(8)
+        stable_items = [(sid, lbl) for sid, lbl, is_stable in GD_SOURCE_CATALOG if is_stable]
+        for idx, (sid, lbl) in enumerate(stable_items):
+            cb = QCheckBox(f"{lbl} ({sid})" if lbl.lower() != sid else lbl)
+            cb.setChecked(sid in active_set)
+            cb.toggled.connect(self._update_ok_enabled)
+            self._source_checks[sid] = cb
+            stable_grid.addWidget(cb, idx // 3, idx % 3)
+        vbox.addLayout(stable_grid)
+
+        other_hdr = QLabel("其他 GD 音源（依 GD 公開 API 動態開放）")
+        other_hdr.setObjectName("SectionHeader")
+        vbox.addWidget(other_hdr)
+
+        other_grid = QGridLayout()
+        other_grid.setContentsMargins(0, 0, 0, 0)
+        other_grid.setHorizontalSpacing(16)
+        other_grid.setVerticalSpacing(8)
+        other_items = [(sid, lbl) for sid, lbl, is_stable in GD_SOURCE_CATALOG if not is_stable]
+        for idx, (sid, lbl) in enumerate(other_items):
+            cb = QCheckBox(f"{lbl} ({sid})" if lbl.lower() != sid else lbl)
+            cb.setChecked(sid in active_set)
+            cb.toggled.connect(self._update_ok_enabled)
+            self._source_checks[sid] = cb
+            other_grid.addWidget(cb, idx // 3, idx % 3)
+        vbox.addLayout(other_grid)
+
+        extra_hdr = QLabel("其他來源代碼（選填，逗號分隔）")
+        extra_hdr.setObjectName("SectionHeader")
+        vbox.addWidget(extra_hdr)
+
+        self.extra_sources_edit = QLineEdit(", ".join(extra_ids))
+        self.extra_sources_edit.setPlaceholderText("例：embeat, netease_album")
+        self.extra_sources_edit.setAccessibleName("自訂額外 GD 來源代碼")
+        self.extra_sources_edit.textChanged.connect(self._update_ok_enabled)
+        vbox.addWidget(self.extra_sources_edit)
+
+        qual_row = QHBoxLayout()
+        qual_row.setContentsMargins(0, 4, 0, 0)
+        qual_row.setSpacing(12)
+        qual_lbl = QLabel("目標音質")
+        qual_lbl.setObjectName("SectionHeader")
+        self.quality_combo = SafeComboBox()
+        self.quality_combo.setAccessibleName("GD 目標音質")
+        self.quality_combo.setMinimumWidth(200)
+        for br_val, full_lbl, _short in GD_QUALITY_OPTIONS:
+            self.quality_combo.addItem(full_lbl, br_val)
+        q_idx = self.quality_combo.findData(audio_br)
+        self.quality_combo.setCurrentIndex(q_idx if q_idx >= 0 else 0)
+        qual_row.addWidget(qual_lbl)
+        qual_row.addStretch(1)
+        qual_row.addWidget(self.quality_combo)
+        vbox.addLayout(qual_row)
+
+        root.addWidget(body, 1)
+
+        footer = QFrame()
+        footer.setObjectName("StatusBar")
+        foot = QHBoxLayout(footer)
+        foot.setContentsMargins(16, 12, 16, 12)
+        foot.setSpacing(8)
+
+        self.reset_btn = QPushButton("重設預設")
+        self.reset_btn.clicked.connect(self._reset_defaults)
+        foot.addWidget(self.reset_btn)
+        foot.addStretch(1)
+
+        self.cancel_btn = QPushButton("取消")
+        self.cancel_btn.clicked.connect(self.reject)
+
+        self.ok_btn = QPushButton("套用")
+        self.ok_btn.setObjectName("PrimaryButton")
+        self.ok_btn.setDefault(True)
+        self.ok_btn.clicked.connect(self.accept)
+
+        foot.addWidget(self.cancel_btn)
+        foot.addWidget(self.ok_btn)
+        root.addWidget(footer)
+
+        self._update_ok_enabled()
+
+    def _reset_defaults(self) -> None:
+        for sid, cb in self._source_checks.items():
+            cb.setChecked(sid in ("joox", "netease"))
+        self.extra_sources_edit.clear()
+        idx = self.quality_combo.findData(999)
+        if idx >= 0:
+            self.quality_combo.setCurrentIndex(idx)
+        self._update_ok_enabled()
+
+    def _update_ok_enabled(self) -> None:
+        self.ok_btn.setEnabled(bool(self.selected_sources()))
+
+    def selected_sources(self) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        for sid, _lbl, _stable in GD_SOURCE_CATALOG:
+            cb = self._source_checks.get(sid)
+            if cb is not None and cb.isChecked() and sid not in seen:
+                seen.add(sid)
+                out.append(sid)
+        raw_extra = self.extra_sources_edit.text().replace("，", ",")
+        for part in raw_extra.split(","):
+            sid = normalize_gd_source_id(part)
+            if sid and sid not in seen:
+                seen.add(sid)
+                out.append(sid)
+        return out
+
+    def selected_br(self) -> int:
+        return int(self.quality_combo.currentData() or 999)

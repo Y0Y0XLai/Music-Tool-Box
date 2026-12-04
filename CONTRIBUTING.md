@@ -1,6 +1,6 @@
 # 參與貢獻指南 (Contributing)
 
-感謝你對 **Music Tool Box** 的興趣！歡迎透過 Issue 回報問題、提出改善建議或提交 Pull Request。
+感謝你對 **Music Toolbox** 的興趣！歡迎透過 Issue 回報問題、提出改善建議或提交 Pull Request。
 
 ## 開發環境需求
 
@@ -26,7 +26,7 @@ uv run --no-sync pytest -v
 ```powershell
 uv sync --group dev --group build
 uv run --no-sync python packaging/build_portable.py
-.\dist\MusicToolBox\MusicToolBox.exe --smoke-test
+.\dist\MusicToolbox\MusicToolbox.exe --smoke-test
 ```
 
 ## 提交 Pull Request 前的檢查清單

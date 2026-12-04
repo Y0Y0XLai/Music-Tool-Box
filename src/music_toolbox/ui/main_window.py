@@ -1,4 +1,4 @@
-"""Clean collapsible-nav desktop window coordinator for Music Tool Box."""
+"""Clean collapsible-nav desktop window coordinator for Music Toolbox."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from PySide6.QtCore import QTimer, QVariantAnimation, Qt
-from PySide6.QtWidgets import QDialog, QMainWindow, QMenu, QMessageBox, QSystemTrayIcon, QWidget
+from PySide6.QtWidgets import QApplication, QDialog, QMainWindow, QMenu, QMessageBox, QSystemTrayIcon, QWidget
 
 from ..audio_player import AudioPreviewPlayer
 from ..config import get_app_root
@@ -38,8 +38,9 @@ from .main_window_builders import (
 from .queue_controller import _QueueMixin, _queue_item_state
 from .theme import resolve_effective_accent, resolve_is_dark, resolve_theme_palette
 from .widgets import DropOverlay, ToastManager
+from .win_chrome import bring_window_to_front
 from .worker_manager import WorkerManager
-from .workspace_controller import _WorkspaceMixin
+from .workspace_controller import _ModeWorkspaceState, _WorkspaceMixin
 
 __all__ = [
     "MainWindow",
@@ -87,6 +88,11 @@ class MainWindow(
 
         self._mode = "gd"  # "gd" | "local" | "batch" | "queue"
         self._gd_searched = False
+        self._searching_mode: str | None = None
+        self._workspace_states: dict[str, _ModeWorkspaceState] = {
+            "gd": _ModeWorkspaceState(),
+            "local": _ModeWorkspaceState(),
+        }
         self._candidates: list[GDTrack] = []
         self._current_bundle: TrackBundle | None = None
         self._current_cover: CoverArt | None = None
@@ -106,6 +112,7 @@ class MainWindow(
         self._saved_inspector_width = max(440, min(900, int(settings.inspector_width or 520)))
 
         self._workers = WorkerManager(self)
+        self._active_job_kind: str | None = None
         self._latest_release: ReleaseInfo | None = None
         self._suppress_table_select = False
         self._suppress_batch_events = False
@@ -145,7 +152,7 @@ class MainWindow(
         self._raw_lyric_offset_ms = 0
         self.audio_player = AudioPreviewPlayer(parent=self)
 
-        self.setWindowTitle("Music Tool Box")
+        self.setWindowTitle("Music Toolbox")
         self.setMinimumSize(1080, 720)
         init_w = max(1080, int(settings.window_width or 1280))
         init_h = max(720, int(settings.window_height or 820))
@@ -211,6 +218,8 @@ class MainWindow(
         self.batch_match_btn.setEnabled(not busy and bool(self._batch_items))
         has_failed = any(_batch_item_state(it) == "failed" for it in self._batch_items)
         self.batch_retry_failed_btn.setEnabled(not busy and has_failed)
+        self.batch_select_all_btn.setEnabled(not busy and bool(self._batch_items))
+        self.batch_recursive_cb.setEnabled(not busy)
         self.pick_folder_btn.setEnabled(not busy)
         self.refetch_lyrics_btn.setEnabled(not busy and bool(self.title_edit.text().strip()))
         self.queue_add_btn.setEnabled(not busy and bool(self._candidates))
@@ -241,15 +250,23 @@ class MainWindow(
 
     def _cancel_active_task(self) -> None:
         if self._workers.cancel_active():
+            job_kind = self._active_job_kind
+            self._active_job_kind = None
+            self._on_search_aborted(self._searching_mode)
             self.progress_bar.setRange(0, 100)
             self.progress_bar.setValue(0)
             self._set_busy(False, "已取消")
+            if job_kind in ("batch_match", "batch_retry", "batch_export", "batch_rematch"):
+                self._handle_batch_cancelled(job_kind)
+            elif job_kind == "queue":
+                self._handle_queue_cancelled()
 
     def _launch_worker(
         self,
         fn: Callable[..., Any],
         *args: Any,
         on_success: Callable[[Any], None],
+        on_error: Callable[[str], None] | None = None,
         status_text: str,
         use_worker_callbacks: bool = False,
         use_status_callback: bool = False,
@@ -257,22 +274,28 @@ class MainWindow(
         use_item_callback: bool = False,
         use_speed_callback: bool = False,
         is_queue_job: bool = False,
+        job_kind: str | None = None,
         **extra_kwargs: Any,
     ) -> None:
+        self._active_job_kind = job_kind or ("queue" if is_queue_job else None)
         self.progress_bar.setRange(0, 100 if use_worker_callbacks else 0)
         self.progress_bar.setValue(0)
         self._set_busy(True, status_text)
 
         def _done(res: Any) -> None:
+            self._active_job_kind = None
             self.progress_bar.setRange(0, 100)
             self.progress_bar.setValue(100)
             self._set_busy(False)
             on_success(res)
 
         def _err(msg: str) -> None:
+            self._active_job_kind = None
             self.progress_bar.setRange(0, 100)
             self.progress_bar.setValue(0)
             self._set_busy(False, f"失敗：{msg}")
+            if on_error is not None:
+                on_error(msg)
             if "已取消" not in msg:
                 QMessageBox.warning(self, "操作失敗", msg)
 
@@ -325,6 +348,7 @@ class MainWindow(
                 status_text=f"正在批次處理 {checked_count} 首音檔...",
                 use_worker_callbacks=True,
                 use_item_callback=True,
+                job_kind="batch_export",
             )
             return
 
@@ -399,8 +423,13 @@ class MainWindow(
 
     def _on_batch_export_finished(self, result: tuple[int, int, Path]) -> None:
         ok, failed, _ = result
+        for item in self._batch_items:
+            st = _batch_item_state(item)
+            if st in ("done", "failed"):
+                item.checked = False
         self._populate_batch_table()
         self._update_batch_counts()
+        self._update_export_enabled()
         msg = f"批次完成：成功 {ok} 首，失敗 {failed} 首"
         self.status_label.setText(msg)
         self.toast.show_toast(msg, level="success" if failed == 0 else "warning")
@@ -478,6 +507,11 @@ class MainWindow(
         has_active_task: bool,
         show_remember: bool = True,
     ) -> tuple[CloseBehavior | None, bool]:
+        if self.isMinimized() or not self.isVisible() or not self.isActiveWindow():
+            bring_window_to_front(self)
+            app = QApplication.instance()
+            if app is not None:
+                app.processEvents()
         dlg = CloseConfirmDialog(
             self._palette,
             has_active_task=has_active_task,
@@ -485,6 +519,7 @@ class MainWindow(
             default_behavior=CloseBehavior.MINIMIZE_TO_TRAY,
             parent=self,
         )
+        QTimer.singleShot(0, lambda d=dlg: bring_window_to_front(d))
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return None, False
         return dlg.selected_behavior, dlg.remember_choice
@@ -518,7 +553,7 @@ class MainWindow(
                 if not self._tray_notified_once:
                     self._tray_notified_once = True
                     self._tray_icon.showMessage(
-                        "Music Tool Box",
+                        "Music Toolbox",
                         "已縮小至系統匣，點擊圖標還原",
                         QSystemTrayIcon.MessageIcon.Information,
                         2500,

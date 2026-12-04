@@ -85,7 +85,7 @@ class _InspectorMixin:
         if q.is_24bit_lossless:
             detail = q.quality_label().replace("24-bit FLAC · ", "")
             return f"24-bit 無損 · {detail}{src_suffix}"
-        strict_suffix = " · 需 24-bit" if (include_strict_hint and self.settings.strict_24bit_only) else ""
+        strict_suffix = " · 需 24-bit" if (include_strict_hint and self.settings.effective_strict_24bit) else ""
         return f"{q.quality_label()}{src_suffix}{strict_suffix}"
 
     def _populate_audio_source_switcher(self, bundle: TrackBundle) -> None:
@@ -205,7 +205,7 @@ class _InspectorMixin:
             enabled = bool(
                 self._current_bundle.selected_track.audio_url
                 and q is not None
-                and (not self.settings.strict_24bit_only or q.is_24bit_lossless)
+                and (not self.settings.effective_strict_24bit or q.is_24bit_lossless)
             )
         self.export_btn.setEnabled(enabled)
 
@@ -755,6 +755,9 @@ class _InspectorMixin:
             elif gd_track.quality and gd_track.quality.duration_sec:
                 duration = gd_track.quality.duration_sec
 
+        target_mode = self._mode
+        target_batch_idx = self._active_batch_idx if target_mode == "batch" else None
+        target_bundle = self._current_bundle
         self._launch_worker(
             self.pipeline.refetch_lyrics,
             title,
@@ -762,14 +765,45 @@ class _InspectorMixin:
             album,
             duration,
             gd_track,
-            on_success=self._on_lyrics_refetched,
+            on_success=lambda res, m=target_mode, bidx=target_batch_idx, bnd=target_bundle: self._on_lyrics_refetched(
+                res, target_mode=m, target_batch_idx=bidx, target_bundle=bnd
+            ),
             status_text="正在重新抓取逐字原文歌詞...",
             use_cancel_callback=True,
         )
 
-    def _on_lyrics_refetched(self, result: tuple[LyricResult | None, list[LyricResult]]) -> None:
+    def _on_lyrics_refetched(
+        self,
+        result: tuple[LyricResult | None, list[LyricResult]],
+        *,
+        target_mode: str | None = None,
+        target_batch_idx: int | None = None,
+        target_bundle: TrackBundle | None = None,
+    ) -> None:
         best, all_cands = result
-        if self._current_bundle is not None:
+        if target_bundle is not None:
+            target_bundle.lyrics = best
+            target_bundle.lyric_candidates = all_cands
+
+        mode = target_mode or self._mode
+        if mode != self._mode or (mode == "batch" and target_batch_idx != self._active_batch_idx):
+            # User switched away mid-refetch: update the original mode's snapshot or batch item silently
+            if mode == "batch" and target_batch_idx is not None and 0 <= target_batch_idx < len(self._batch_items):
+                it = self._batch_items[target_batch_idx]
+                it.edited_lyrics = best.text if best is not None else ""
+                self._refresh_batch_row(target_batch_idx, it)
+            elif mode in self._workspace_states:
+                st = self._workspace_states[mode]
+                st.lyric_candidates = list(all_cands)
+                st.active_lyric_idx = (
+                    all_cands.index(best) if best is not None and best in all_cands else (0 if all_cands else -1)
+                )
+                st.lyrics = best.text if best is not None else ""
+                st.raw_lyric_offset_ms = 0
+            self.status_label.setText(f"已更新歌詞：{best.display_label()}" if best is not None else "找不到可用歌詞")
+            return
+
+        if self._current_bundle is not None and target_bundle is None:
             self._current_bundle.lyrics = best
             self._current_bundle.lyric_candidates = all_cands
         self._suppress_editor_sync = True

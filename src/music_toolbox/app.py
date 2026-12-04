@@ -1,4 +1,4 @@
-"""Application entrypoint for Music Tool Box desktop GUI."""
+"""Application entrypoint for Music Toolbox desktop GUI."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from PIL import Image
 from PySide6.QtGui import QFont, QIcon, QPixmap
 from PySide6.QtWidgets import QApplication
 
-from .config import get_app_root, get_resource_path, load_settings
+from .config import get_app_root, load_settings, resolve_app_icon_path
 from .single_instance import SingleInstanceGuard
 from .ui.main_window import MainWindow
 from .ui.theme import (
@@ -75,9 +75,9 @@ def main(argv: list[str] | None = None) -> int:
         app = existing if isinstance(existing, QApplication) else QApplication([sys.argv[0]])
         app.setStyle("Fusion")
 
-        app.setApplicationName("Music Tool Box")
-        icon_path = get_resource_path("packaging/icon.ico")
-        if icon_path.is_file():
+        app.setApplicationName("Music Toolbox")
+        icon_path = resolve_app_icon_path()
+        if icon_path is not None:
             app.setWindowIcon(QIcon(str(icon_path)))
 
         font = QFont("Microsoft JhengHei UI", 9)

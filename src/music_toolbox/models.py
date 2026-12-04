@@ -1,13 +1,79 @@
-"""Core data models for Music Tool Box."""
+"""Core data models for Music Toolbox."""
 
 from __future__ import annotations
 
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
+
+# Official GD Studio public API sources: (id, display_label, currently_stable_in_public_api)
+GD_SOURCE_CATALOG: tuple[tuple[str, str, bool], ...] = (
+    ("joox", "JOOX", True),
+    ("netease", "網易雲", True),
+    ("bilibili", "B 站", True),
+    ("tencent", "QQ 音樂", False),
+    ("kuwo", "酷我", False),
+    ("tidal", "Tidal", False),
+    ("qobuz", "Qobuz", False),
+    ("apple", "Apple Music", False),
+    ("ytmusic", "YouTube Music", False),
+    ("spotify", "Spotify", False),
+)
+
+_GD_SOURCE_LABELS: dict[str, str] = {sid: lbl for sid, lbl, _ in GD_SOURCE_CATALOG}
+_GD_SOURCE_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
+# Official GD Studio API `br` quality tiers: (br_value, full_label, compact_label)
+GD_QUALITY_OPTIONS: tuple[tuple[int, str, str], ...] = (
+    (999, "24-bit 無損 (999)", "24-bit 無損"),
+    (740, "16-bit 無損 (740)", "16-bit 無損"),
+    (320, "320 kbps 高品質", "320K 高品質"),
+    (192, "192 kbps 較高音質", "192K 較高"),
+    (128, "128 kbps 標準音質", "128K 標準"),
+)
+GD_VALID_BRS: tuple[int, ...] = tuple(br for br, _, _ in GD_QUALITY_OPTIONS)
+
+
+def normalize_gd_source_id(raw: str) -> str:
+    """Validate and normalize a GD API source identifier, returning '' when invalid."""
+    cleaned = str(raw or "").strip().lower()
+    return cleaned if _GD_SOURCE_TOKEN_RE.fullmatch(cleaned) else ""
+
+
+def gd_source_label(source: str) -> str:
+    """Human-readable Traditional Chinese / brand name for a GD source identifier."""
+    key = str(source or "").strip().lower()
+    if key in _GD_SOURCE_LABELS:
+        return _GD_SOURCE_LABELS[key]
+    if key.endswith("_album"):
+        base = key[:-6]
+        return f"{_GD_SOURCE_LABELS.get(base, base)}（專輯）"
+    return str(source or "")
+
+
+def gd_quality_label(br: int, *, short: bool = False) -> str:
+    """Return human-readable label for a GD API `br` quality tier."""
+    for val, full_lbl, short_lbl in GD_QUALITY_OPTIONS:
+        if val == br:
+            return short_lbl if short else full_lbl
+    return f"{br} kbps"
+
+
+def format_gd_sources_summary(sources: Sequence[str], *, compact: bool = False) -> str:
+    """Format a concise summary of selected custom GD sources for toolbar / settings UI."""
+    clean = [s for s in (normalize_gd_source_id(x) for x in sources) if s]
+    if not clean:
+        clean = ["joox", "netease"]
+    if len(clean) == 1:
+        lbl = gd_source_label(clean[0])
+        return f"自訂（{lbl}）" if compact else lbl
+    if compact:
+        return f"自訂（{len(clean)} 源）"
+    return " · ".join(gd_source_label(s) for s in clean)
 
 
 class DownloadCancelledError(Exception):
@@ -153,7 +219,7 @@ class GDTrack:
     @property
     def source_label(self) -> str:
         """Human-readable GD source name."""
-        return {"joox": "JOOX", "netease": "網易雲"}.get(self.source, self.source)
+        return gd_source_label(self.source)
 
 
 @dataclass(slots=True)
@@ -263,6 +329,9 @@ class AppSettings:
 
     output_dir: str = field(default_factory=lambda: str(Path.cwd() / "output"))
     strict_24bit_only: bool = False
+    gd_source_mode: str = "auto"  # "auto" | "joox" | "netease" | "custom"
+    gd_custom_sources: list[str] = field(default_factory=lambda: ["joox", "netease"])
+    gd_audio_br: int = 999  # 999 | 740 | 320 | 192 | 128
     lyrics_style: LyricsStyle = LyricsStyle.ENHANCED_LRC
     lrc_ms_digits: int = 3
     gd_min_interval_sec: float = 1.2
@@ -289,3 +358,8 @@ class AppSettings:
     github_repo: str = ""
     check_update_on_startup: bool = False
     skipped_update_version: str = ""
+
+    @property
+    def effective_strict_24bit(self) -> bool:
+        """True only when 24-bit guard is enabled and target GD quality is 24-bit lossless (999)."""
+        return bool(self.strict_24bit_only and self.gd_audio_br == 999)

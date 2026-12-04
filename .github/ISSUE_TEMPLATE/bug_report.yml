@@ -9,7 +9,7 @@ body:
       label: 使用方式與版本
       description: 你是透過 Releases 下載免安裝版，還是從原始碼啟動？
       options:
-        - GitHub Releases 免安裝可攜版 (.zip / MusicToolBox.exe)
+        - GitHub Releases 免安裝可攜版 (.zip / MusicToolbox.exe)
         - 從原始碼執行 (run.bat / uv run)
     validations:
       required: true

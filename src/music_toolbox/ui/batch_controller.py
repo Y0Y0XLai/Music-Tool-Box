@@ -13,6 +13,8 @@ from PySide6.QtWidgets import QFileDialog, QInputDialog, QMessageBox, QTableWidg
 from ..audio_probe import parse_filename_query, read_local_audio_info
 from ..models import BatchItem, GDQueueItem, TrackBundle
 from ..pipeline import scan_audio_folder
+from .icons import make_icon
+from .theme import ThemePalette, accent_fg_hex
 from .widgets import ROLE_ICON_COLOR, ROLE_ICON_NAME, ROLE_PRIMARY, ROLE_SUBTITLE, StyledMenu
 
 
@@ -26,6 +28,13 @@ def _batch_item_state(item: BatchItem) -> str:
     return "pending"
 
 
+def _batch_status_color(item: BatchItem, pal: ThemePalette) -> str | None:
+    if item.status.startswith("已跳過"):
+        return pal.warning
+    st = _batch_item_state(item)
+    return {"failed": pal.error, "done": pal.success, "ready": pal.accent}.get(st)
+
+
 class _BatchMixin:
     """Batch folder scanning, row state, right-pane editing sync, and batch matching methods."""
 
@@ -37,21 +46,61 @@ class _BatchMixin:
 
     def _rescan_batch_folder(self) -> None:
         if self._batch_folder is not None and self._batch_folder.is_dir():
-            self.load_batch_folder(self._batch_folder)
+            self.load_batch_folder(self._batch_folder, preserve_existing=True)
 
-    def load_batch_folder(self, folder: Path) -> None:
-        """Scan `folder` for audio files and populate the batch table."""
+    def load_batch_folder(self, folder: Path, *, preserve_existing: bool = False) -> None:
+        """Scan `folder` for audio files and populate the batch table, preserving matched states when rescanning the same folder."""
         self.set_mode("batch")
+        same_folder = False
+        if self._batch_folder is not None:
+            try:
+                same_folder = self._batch_folder.resolve() == folder.resolve()
+            except OSError:
+                same_folder = self._batch_folder == folder
+        keep_states = preserve_existing or same_folder
+        existing_by_path: dict[Path, BatchItem] = {}
+        active_path: Path | None = None
+        if keep_states and self._batch_items:
+            for it in self._batch_items:
+                try:
+                    existing_by_path[it.audio_path.resolve()] = it
+                except OSError:
+                    existing_by_path[it.audio_path] = it
+            if self._active_batch_idx is not None and 0 <= self._active_batch_idx < len(self._batch_items):
+                try:
+                    active_path = self._batch_items[self._active_batch_idx].audio_path.resolve()
+                except OSError:
+                    active_path = self._batch_items[self._active_batch_idx].audio_path
+
         self._batch_folder = folder
         self._active_batch_idx = None
         paths = scan_audio_folder(folder, recursive=self.batch_recursive_cb.isChecked())
-        self._batch_items = [BatchItem(audio_path=p) for p in paths]
+        new_items: list[BatchItem] = []
+        for idx, p in enumerate(paths):
+            try:
+                key = p.resolve()
+            except OSError:
+                key = p
+            reused = existing_by_path.get(key)
+            if reused is not None:
+                new_items.append(reused)
+                if active_path is not None and key == active_path:
+                    self._active_batch_idx = idx
+            else:
+                new_items.append(BatchItem(audio_path=p))
+        self._batch_items = new_items
+        if self._active_batch_idx is None:
+            self._clear_inspector_pane()
         self.batch_folder_label.setText(folder.name)
         self._populate_batch_table()
-        self.batch_match_btn.setEnabled(bool(self._batch_items))
         self._sync_mode_ui()
         self._update_batch_counts()
         self._update_export_enabled()
+        if self._active_batch_idx is not None and 0 <= self._active_batch_idx < len(self._batch_items):
+            self._suppress_batch_events = True
+            self.batch_table.selectRow(self._active_batch_idx)
+            self._suppress_batch_events = False
+            self._apply_batch_item_to_right_pane(self._batch_items[self._active_batch_idx])
         self.status_label.setText(
             f"已載入資料夾 {folder.name} 共 {len(paths)} 首" if paths else "該資料夾內沒有支援的音訊檔案"
         )
@@ -66,6 +115,7 @@ class _BatchMixin:
             self.batch_table.setItem(row, 0, chk)
             self._refresh_batch_row(row, item)
         self._suppress_batch_events = False
+        self._batch_col_layout.refit()
         self.batch_table_wrap.set_empty(len(self._batch_items) == 0)
         if self._mode == "batch":
             self.apply_sidebar_filter(self._batch_filter)
@@ -106,18 +156,20 @@ class _BatchMixin:
         main_cell.setData(ROLE_PRIMARY, item.audio_path.name)
         main_cell.setData(ROLE_SUBTITLE, self._batch_match_summary(item))
         main_cell.setData(ROLE_ICON_NAME, "disc" if is_hires else "music")
-        main_cell.setData(ROLE_ICON_COLOR, {"done": "success", "ready": "accent"}.get(st, "muted"))
+        main_cell.setData(ROLE_ICON_COLOR, {"done": "success", "failed": "error"}.get(st, "accent"))
         self.batch_table.setItem(row, 1, main_cell)
-        self.batch_table.setItem(row, 2, QTableWidgetItem(self._batch_lyric_summary(item)))
+        lyric_item = QTableWidgetItem(self._batch_lyric_summary(item))
+        lyric_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.batch_table.setItem(row, 2, lyric_item)
 
         status_item = QTableWidgetItem(item.status)
-        status_color = {"failed": pal.error, "done": pal.success, "ready": pal.accent}.get(st)
-        if item.status.startswith("已跳過"):
-            status_color = pal.warning
+        status_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        status_color = _batch_status_color(item, pal)
         if status_color:
             status_item.setForeground(QColor(status_color))
         self.batch_table.setItem(row, 3, status_item)
         self._suppress_batch_events = False
+        self._batch_col_layout.refit()
 
     def _retheme_batch_status_colors(self) -> None:
         pal = self._palette
@@ -127,10 +179,7 @@ class _BatchMixin:
             status_item = self.batch_table.item(row, 3)
             if status_item is None:
                 continue
-            st = _batch_item_state(item)
-            status_color = {"failed": pal.error, "done": pal.success, "ready": pal.accent}.get(st)
-            if item.status.startswith("已跳過"):
-                status_color = pal.warning
+            status_color = _batch_status_color(item, pal)
             if status_color:
                 status_item.setForeground(QColor(status_color))
 
@@ -157,15 +206,99 @@ class _BatchMixin:
         self._update_batch_counts()
         self._update_export_enabled()
 
+    def _refresh_batch_cta_icons(self, pal: ThemePalette) -> None:
+        primary_fg = accent_fg_hex(pal.accent)
+        folder_role = str(self.pick_folder_btn.property("ctaRole") or "primary")
+        match_role = str(self.batch_match_btn.property("ctaRole") or "soft")
+        folder_color = primary_fg if folder_role == "primary" else pal.text
+        match_color = (
+            primary_fg
+            if match_role == "primary"
+            else (pal.accent if self.batch_match_btn.isEnabled() else pal.muted)
+        )
+        self.pick_folder_btn.setIcon(make_icon("folder_plus", folder_color, size=16))
+        self.batch_match_btn.setIcon(make_icon("sparkles", match_color, size=16))
+
+    def _refresh_batch_action_buttons(self) -> None:
+        """Sync batch toolbar buttons (自動匹配/繼續匹配, 全選/取消全選), CTA prominence, and export button output count."""
+        total = len(self._batch_items)
+        checked = sum(1 for it in self._batch_items if it.checked)
+        states = [_batch_item_state(it) for it in self._batch_items]
+        ready_cnt = states.count("ready")
+        done_cnt = states.count("done")
+        pending_cnt = states.count("pending")
+        failed_cnt = states.count("failed")
+        busy = self._workers.is_busy()
+
+        can_resume = (ready_cnt > 0 or done_cnt > 0) and pending_cnt > 0
+        self.batch_match_btn.setText("繼續匹配" if can_resume else "自動匹配")
+        self.batch_match_btn.setToolTip(
+            f"繼續匹配剩餘 {pending_cnt} 首未處理音檔（保留已備妥與已完成項目）"
+            if can_resume
+            else "自動為已勾選音檔搜尋封面、標籤與逐字歌詞"
+        )
+        self.batch_match_btn.setEnabled(not busy and total > 0)
+        self.batch_retry_failed_btn.setEnabled(not busy and failed_cnt > 0)
+        self.batch_select_all_btn.setText("取消全選" if (total > 0 and checked == total) else "全選")
+        self.batch_select_all_btn.setEnabled(not busy and total > 0)
+
+        # Promote 自動匹配 / 繼續匹配 to the hero primary CTA once a folder with pending items is loaded
+        folder_role = "primary" if total == 0 else "secondary"
+        match_role = "primary" if (total > 0 and pending_cnt > 0) else "soft"
+        self._set_widget_prop(self.pick_folder_btn, "ctaRole", folder_role)
+        self._set_widget_prop(self.batch_match_btn, "ctaRole", match_role)
+        self._refresh_batch_cta_icons(self._palette)
+
+        if self._mode == "batch":
+            prefix = "批次覆寫原檔" if self.settings.local_overwrite_in_place else "批次內嵌輸出"
+            self.export_btn.setText(f"{prefix}（{checked}）")
+
     def _update_batch_counts(self) -> None:
         checked = sum(1 for it in self._batch_items if it.checked)
         total = len(self._batch_items)
-        failed = sum(1 for it in self._batch_items if _batch_item_state(it) == "failed")
         self.batch_count_label.setText(f"{checked} / {total} 首")
-        busy = self._workers.is_busy()
-        self.batch_retry_failed_btn.setEnabled(not busy and failed > 0)
+        self._refresh_batch_action_buttons()
         if self._mode == "batch":
             self._refresh_filter_bars()
+
+    def _handle_batch_cancelled(self, job_kind: str) -> None:
+        """Cleanly restore in-flight rows on cancel, preserve folder/progress, and auto-uncheck unfinished items."""
+        unchecked_unfinished = 0
+        ready_kept = 0
+        done_cnt = 0
+        for item in self._batch_items:
+            if item.status in ("匹配中...", "重試匹配中...", "內嵌中...", "手動重搜中..."):
+                item.status = "已備妥" if item.bundle is not None else "待處理"
+            st = _batch_item_state(item)
+            if st == "ready":
+                ready_kept += 1
+            elif st == "done":
+                done_cnt += 1
+                item.checked = False
+            else:
+                if item.checked:
+                    item.checked = False
+                    unchecked_unfinished += 1
+
+        self._populate_batch_table()
+        self._update_batch_counts()
+        self._update_export_enabled()
+
+        pending_rem = sum(1 for it in self._batch_items if _batch_item_state(it) == "pending")
+        if job_kind == "batch_export":
+            msg = (
+                f"已暫停輸出：已完成 {done_cnt} 首，剩餘 {ready_kept} 首已備妥"
+                + (f"（已自動取消勾選 {unchecked_unfinished} 首未完成項目）" if unchecked_unfinished else "")
+            )
+        else:
+            resume_hint = f"，可點「繼續匹配」接續剩餘 {pending_rem} 首" if pending_rem > 0 else ""
+            msg = (
+                f"已暫停匹配：保留 {ready_kept} 首已備妥項目"
+                + (f"，已自動取消勾選 {unchecked_unfinished} 首未完成項目" if unchecked_unfinished else "")
+                + resume_hint
+            )
+        self.status_label.setText(msg)
+        self.toast.show_toast(msg, level="info")
 
     def _sync_right_pane_to_active_batch_item(self) -> None:
         if self._suppress_editor_sync or self._active_batch_idx is None:
@@ -271,7 +404,24 @@ class _BatchMixin:
             self._apply_batch_item_to_right_pane(item)
 
     def _trigger_batch_match(self) -> None:
-        if not any(it.checked for it in self._batch_items):
+        if not self._batch_items:
+            return
+        pending_unchecked = [
+            it for it in self._batch_items if (not it.checked) and it.bundle is None and _batch_item_state(it) == "pending"
+        ]
+        if self.batch_match_btn.text() == "繼續匹配" and pending_unchecked:
+            for it in pending_unchecked:
+                it.checked = True
+            self._populate_batch_table()
+            self._update_batch_counts()
+            self._update_export_enabled()
+        checked_unmatched = [
+            it for it in self._batch_items if it.checked and it.bundle is None and _batch_item_state(it) != "done"
+        ]
+        if not checked_unmatched:
+            if any(it.checked for it in self._batch_items):
+                self.toast.show_toast("已勾選的音檔皆已完成匹配，可直接輸出", level="info")
+                return
             QMessageBox.information(self, "提示", "請先勾選至少一首待匹配歌曲。")
             return
         self._sync_right_pane_to_active_batch_item()
@@ -282,6 +432,7 @@ class _BatchMixin:
             status_text="正在批次匹配歌曲資訊與逐字歌詞...",
             use_worker_callbacks=True,
             use_item_callback=True,
+            job_kind="batch_match",
         )
 
     def _trigger_batch_retry_failed(self) -> None:
@@ -295,6 +446,7 @@ class _BatchMixin:
             status_text="正在重試失敗項目的 GD 與歌詞匹配...",
             use_worker_callbacks=True,
             use_item_callback=True,
+            job_kind="batch_retry",
         )
 
     def _on_batch_context_menu(self, pos: Any) -> None:
@@ -377,12 +529,19 @@ class _BatchMixin:
             status_text=f"正在手動搜尋「{custom_query}」...",
             use_status_callback=True,
             use_cancel_callback=True,
+            job_kind="batch_rematch",
         )
 
     def _on_batch_match_finished(self, summary: tuple[int, int]) -> None:
         ok, failed = summary
+        auto_unchecked = 0
+        for item in self._batch_items:
+            if _batch_item_state(item) == "failed" and item.checked:
+                item.checked = False
+                auto_unchecked += 1
         self._populate_batch_table()
         self._update_batch_counts()
+        self._update_export_enabled()
         if self._active_batch_idx is not None and 0 <= self._active_batch_idx < len(self._batch_items):
             active = self._batch_items[self._active_batch_idx]
             if active.bundle is not None:
@@ -391,6 +550,12 @@ class _BatchMixin:
             self._active_batch_idx = 0
             self.batch_table.selectRow(0)
             self._apply_batch_item_to_right_pane(self._batch_items[0])
+        if failed > 0:
+            msg = f"匹配完成：成功 {ok} 首，失敗 {failed} 首（已自動取消勾選 {auto_unchecked} 首未完成項目）"
+            self.status_label.setText(msg)
+            self.toast.show_toast(msg, level="warning")
+        else:
+            self.status_label.setText(f"匹配完成：共 {ok} 首已備妥")
         msg = f"批次匹配完成：成功 {ok} 首，失敗 {failed} 首"
         self.status_label.setText(msg)
         self.toast.show_toast(msg, level="success" if failed == 0 else "warning")

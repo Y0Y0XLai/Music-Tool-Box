@@ -54,27 +54,32 @@ def prepare_cover_bytes(
     max_bytes: int = 1_500_000,
     preserve_original: bool = False,
 ) -> tuple[bytes, str, int, int]:
-    """Validate cover image; resize/compress unless preserve_original is True."""
+    """Validate cover image; normalize to player-safe JPEG/PNG and shrink unless preserve_original is True."""
     with Image.open(BytesIO(raw_bytes)) as img:
         img.load()
         width, height = img.size
         src_fmt = (img.format or "").upper()
+        is_jpeg = src_fmt in ("JPEG", "JPG")
+        is_png = src_fmt == "PNG"
+
         if preserve_original:
-            raw_mime = {
-                "JPEG": "image/jpeg",
-                "JPG": "image/jpeg",
-                "PNG": "image/png",
-                "WEBP": "image/webp",
-                "GIF": "image/gif",
-            }.get(src_fmt, mime or "image/jpeg")
-            return raw_bytes, raw_mime, width, height
+            if is_jpeg or is_png:
+                raw_mime = "image/png" if is_png else "image/jpeg"
+                return raw_bytes, raw_mime, width, height
+            # Windows Explorer / Media Player / MP4 atoms cannot decode WEBP/GIF inside audio tags;
+            # transcode losslessly to PNG to preserve full resolution and quality.
+            png_buf = BytesIO()
+            img.save(png_buf, format="PNG")
+            return png_buf.getvalue(), "image/png", width, height
 
         needs_resize = max(width, height) > max_dim
-        needs_convert = src_fmt not in ("JPEG", "JPG", "PNG")
+        needs_convert = not (is_jpeg or is_png)
         needs_shrink = len(raw_bytes) > max_bytes
+        # Baseline RGB JPEG avoids decoder failures on progressive or CMYK JPEGs in Windows/hardware players.
+        needs_jpeg_compat = is_jpeg and (bool(img.info.get("progressive")) or img.mode != "RGB")
 
-        if not needs_resize and not needs_convert and not needs_shrink:
-            out_mime = "image/png" if src_fmt == "PNG" else "image/jpeg"
+        if not needs_resize and not needs_convert and not needs_shrink and not needs_jpeg_compat:
+            out_mime = "image/png" if is_png else "image/jpeg"
             return raw_bytes, out_mime, width, height
 
         working = img.copy()
@@ -82,7 +87,7 @@ def prepare_cover_bytes(
             working.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
         new_w, new_h = working.size
 
-        if src_fmt == "PNG" and not needs_convert:
+        if is_png and not needs_convert:
             png_buf = BytesIO()
             working.save(png_buf, format="PNG", optimize=True)
             png_bytes = png_buf.getvalue()
@@ -100,7 +105,7 @@ def prepare_cover_bytes(
                 candidate.thumbnail((dim_cap, dim_cap), Image.Resampling.LANCZOS)
             for quality in (92, 85, 78, 70):
                 jpg_buf = BytesIO()
-                candidate.save(jpg_buf, format="JPEG", quality=quality, optimize=True)
+                candidate.save(jpg_buf, format="JPEG", quality=quality, optimize=True, progressive=False)
                 data = jpg_buf.getvalue()
                 best_bytes = data
                 best_size = candidate.size
@@ -138,7 +143,7 @@ def _make_flac_picture(cover: CoverArt, preserve_original: bool = False) -> Pict
     pic = Picture()
     pic.type = 3  # Front cover
     pic.mime = mime
-    pic.desc = "Cover"
+    pic.desc = ""
     pic.width = width
     pic.height = height
     pic.depth = depth
@@ -164,9 +169,15 @@ def _flac_metadata_bytes(path: Path) -> int:
             fh.seek(blen, os.SEEK_CUR)
 
 
-def _parse_leading_int(raw: str) -> int | None:
-    m = re.match(r"^\s*(\d+)", raw or "")
-    return int(m.group(1)) if m else None
+def _parse_track_tuple(raw: str) -> tuple[int, int] | None:
+    m = re.match(r"^\s*(\d+)(?:\s*/\s*(\d+))?", raw or "")
+    if not m:
+        return None
+    track = int(m.group(1))
+    if track <= 0:
+        return None
+    total = int(m.group(2)) if m.group(2) else 0
+    return (track, total)
 
 
 def _apply_id3_tags(
@@ -182,29 +193,32 @@ def _apply_id3_tags(
     album_artist: str = "",
     preserve_original_cover: bool = False,
 ) -> None:
-    for frame_id in ("TIT2", "TPE1", "TALB", "TRCK", "TDRC", "TYER", "TPE2", "USLT", "SYLT", "APIC"):
+    for frame_id in ("TIT2", "TPE1", "TALB", "TRCK", "TDRC", "TYER", "TDAT", "TPE2", "USLT", "SYLT", "APIC"):
         tags.delall(frame_id)
+    # Use UTF-16 (encoding=1) for text frames and Latin-1 (encoding=0) with empty desc for APIC,
+    # then downgrade to ID3v2.3 so Windows Explorer, Media Player, and hardware players render covers reliably.
     if title:
-        tags.add(TIT2(encoding=3, text=[title]))
+        tags.add(TIT2(encoding=1, text=[title]))
     if artist:
-        tags.add(TPE1(encoding=3, text=[artist]))
+        tags.add(TPE1(encoding=1, text=[artist]))
     if album:
-        tags.add(TALB(encoding=3, text=[album]))
+        tags.add(TALB(encoding=1, text=[album]))
     if track_number:
-        tags.add(TRCK(encoding=3, text=[track_number]))
+        tags.add(TRCK(encoding=1, text=[track_number]))
     if year:
-        tags.add(TDRC(encoding=3, text=[year]))
+        tags.add(TDRC(encoding=1, text=[year]))
     if album_artist:
-        tags.add(TPE2(encoding=3, text=[album_artist]))
+        tags.add(TPE2(encoding=1, text=[album_artist]))
     if lyrics:
-        tags.add(USLT(encoding=3, lang="eng", desc="", text=lyrics))
+        tags.add(USLT(encoding=1, lang="eng", desc="", text=lyrics))
     if cover is not None:
         pic_bytes, mime, _, _ = prepare_cover_bytes(
             cover.data,
             cover.mime,
             preserve_original=preserve_original_cover,
         )
-        tags.add(APIC(encoding=3, mime=mime, type=3, desc="Cover", data=pic_bytes))
+        tags.add(APIC(encoding=0, mime=mime, type=3, desc="", data=pic_bytes))
+    tags.update_to_v23()
 
 
 def _embed_into_path(
@@ -259,7 +273,7 @@ def _embed_into_path(
             album_artist=album_artist,
             preserve_original_cover=preserve_original_cover,
         )
-        audio.save(v2_version=4)
+        audio.save(v2_version=3, v1=0)
         return
 
     if ext in (".m4a", ".mp4", ".aac"):
@@ -279,9 +293,9 @@ def _embed_into_path(
                 audio.tags[key] = [val]
             elif key in audio.tags:
                 del audio.tags[key]
-        tr_int = _parse_leading_int(track_number)
-        if tr_int and tr_int > 0:
-            audio.tags["trkn"] = [(tr_int, 0)]
+        tr_tuple = _parse_track_tuple(track_number)
+        if tr_tuple is not None:
+            audio.tags["trkn"] = [tr_tuple]
         elif "trkn" in audio.tags:
             del audio.tags["trkn"]
         if cover is not None:
@@ -316,7 +330,7 @@ def _embed_into_path(
             album_artist=album_artist,
             preserve_original_cover=preserve_original_cover,
         )
-        audio.save()
+        audio.save(v2_version=3)
         return
 
     if ext in (".ogg", ".opus"):
@@ -384,7 +398,8 @@ def verify_embedded_file(path: Path) -> dict[str, Any]:
         summary["artist"] = str(tags["TPE1"].text[0]) if "TPE1" in tags and tags["TPE1"].text else ""
         summary["album"] = str(tags["TALB"].text[0]) if "TALB" in tags and tags["TALB"].text else ""
         summary["track_number"] = str(tags["TRCK"].text[0]) if "TRCK" in tags and tags["TRCK"].text else ""
-        summary["year"] = str(tags["TDRC"].text[0]) if "TDRC" in tags and tags["TDRC"].text else ""
+        year_frame = tags.get("TDRC") or tags.get("TYER")
+        summary["year"] = str(year_frame.text[0]) if year_frame and year_frame.text else ""
         summary["album_artist"] = str(tags["TPE2"].text[0]) if "TPE2" in tags and tags["TPE2"].text else ""
         uslts = tags.getall("USLT") if hasattr(tags, "getall") else []
         summary["lyrics"] = str(uslts[0].text) if uslts else ""

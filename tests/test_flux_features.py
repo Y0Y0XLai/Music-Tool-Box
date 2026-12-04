@@ -37,16 +37,15 @@ from music_toolbox.pipeline import (
     MusicPipeline,
     OutputSkippedError,
     SpeedTracker,
-    format_bytes,
     format_output_relative_path,
-    format_speed,
     resolve_output_conflict,
 )
+from music_toolbox.formatting import format_bytes, format_speed
 from music_toolbox.tagger import verify_embedded_file
 from music_toolbox.task_store import load_task_queue, save_task_queue
 from music_toolbox.ui.dialogs import CloseConfirmDialog, CoverLightboxDialog
 from music_toolbox.ui.icons import load_rounded_icon_pixmap, make_icon, make_pixmap
-from music_toolbox.ui.main_window import MainWindow
+from music_toolbox.ui.main_window import NAV_COLLAPSED_WIDTH, NAV_EXPANDED_WIDTH, MainWindow
 from music_toolbox.updater import APP_VERSION
 from music_toolbox.ui.settings_dialog import SettingsDialog
 from music_toolbox.ui.theme import (
@@ -432,8 +431,8 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     app = _get_app()
     assert not make_icon("search", "#3B82F6", 18).isNull()
     gear_img = make_pixmap("settings", "#FFFFFF", 16).toImage()
-    sliders_img = make_pixmap("sliders", "#FFFFFF", 16).toImage()
-    assert gear_img != sliders_img
+    search_img = make_pixmap("search", "#FFFFFF", 16).toImage()
+    assert gear_img != search_img
 
     icon_file = get_resource_path("packaging/icon.ico")
     assert icon_file.is_file()
@@ -460,31 +459,38 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     win.show()
     app.processEvents()
 
-    # Full-width unified top bar + permanent top-left [Logo v] & sidebar toggle + zero right-pane jump
-    assert win.top_toolbar.width() == win.width()
-    assert win.top_toolbar.mapTo(win, QPoint(0, 0)) == QPoint(0, 0)
-    assert win.nav_sidebar.width() == 192
-    assert win.nav_sidebar.mapTo(win, QPoint(0, 0)).y() == win.top_toolbar.height()
-    assert win.app_menu_btn.size() == QSize(48, 32)
-    assert win.sidebar_toggle_btn.size() == QSize(32, 32)
+    # Full-height collapsible sidebar + right-hand top toolbar + static brand header (no dropdown menu) + zero right-pane jump
+    assert win.windowTitle() == "Music Toolbox"
+    assert not hasattr(win, "app_menu_btn")
+    assert not hasattr(win, "_build_app_menu")
+    assert not hasattr(win, "theme_btn")
+    assert win.nav_sidebar.width() == NAV_EXPANDED_WIDTH
+    assert win.nav_sidebar.mapTo(win, QPoint(0, 0)) == QPoint(0, 0)
+    assert win.top_toolbar.mapTo(win, QPoint(0, 0)) == QPoint(NAV_EXPANDED_WIDTH, 0)
+    assert win.top_toolbar.width() == win.width() - NAV_EXPANDED_WIDTH
+    assert win.sidebar_toggle_btn.size() == QSize(36, 36)
     assert win.cmd_palette_btn.size() == QSize(32, 32)
     assert win.view_toggle_btn.size() == QSize(32, 32)
     assert win.view_toggle_btn.isCheckable() is True
-    assert win.app_menu_btn.isVisible() is True
-    assert win.nav_logo_label.isVisible() is True
+    assert win.brand_header_wrap.isVisible() is True
+    assert win.brand_title_label.text() == "Music Toolbox"
+    # Wide enough for full "Music Toolbox" (111px in Windows JhengHei UI 16px DemiBold) without clipping
+    assert win.brand_title_label.width() >= 116
     assert not win.nav_logo_label.pixmap().isNull()
-    app_pos_before = win.app_menu_btn.mapTo(win, QPoint(0, 0))
     toggle_pos_before = win.sidebar_toggle_btn.mapTo(win, QPoint(0, 0))
+    brand_x_before = win.nav_logo_label.mapTo(win, QPoint(0, 0)).x()
     insp_w_before = win.inspector_pane.width()
     insp_left_before = win.inspector_pane.mapTo(win, QPoint(0, 0)).x()
     insp_right_before = win.inspector_pane.mapTo(win, QPoint(insp_w_before - 1, 0)).x()
 
     win.toggle_sidebar()
     app.processEvents()
-    assert win.nav_sidebar.width() == 56
-    assert win.app_menu_btn.isVisible() is True
-    assert win.nav_logo_label.isVisible() is True
-    assert win.app_menu_btn.mapTo(win, QPoint(0, 0)) == app_pos_before
+    assert win.nav_sidebar.width() == NAV_COLLAPSED_WIDTH
+    assert win.top_toolbar.mapTo(win, QPoint(0, 0)) == QPoint(NAV_COLLAPSED_WIDTH, 0)
+    assert win.brand_header_wrap.isVisible() is True
+    assert win.brand_title_label.text() == "Music Toolbox"
+    assert win.brand_title_label.width() >= 116
+    assert win.nav_logo_label.mapTo(win, QPoint(0, 0)).x() == brand_x_before
     assert win.sidebar_toggle_btn.mapTo(win, QPoint(0, 0)) == toggle_pos_before
     assert win.settings.sidebar_visible is False
     assert abs(win.inspector_pane.width() - insp_w_before) <= 1
@@ -493,26 +499,39 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
 
     win.toggle_sidebar()
     app.processEvents()
-    assert win.nav_sidebar.width() == 192
-    assert win.app_menu_btn.isVisible() is True
-    assert win.nav_logo_label.isVisible() is True
-    assert win.app_menu_btn.mapTo(win, QPoint(0, 0)) == app_pos_before
+    assert win.nav_sidebar.width() == NAV_EXPANDED_WIDTH
+    assert win.brand_header_wrap.isVisible() is True
+    assert win.nav_logo_label.mapTo(win, QPoint(0, 0)).x() == brand_x_before
     assert win.sidebar_toggle_btn.mapTo(win, QPoint(0, 0)) == toggle_pos_before
     assert win.settings.sidebar_visible is True
     assert abs(win.inspector_pane.width() - insp_w_before) <= 1
     assert abs(win.inspector_pane.mapTo(win, QPoint(0, 0)).x() - insp_left_before) <= 1
     assert abs(win.inspector_pane.mapTo(win, QPoint(win.inspector_pane.width() - 1, 0)).x() - insp_right_before) <= 1
 
+    # Preset popup menu uses fixed-width icon gutters (no text-padded "✓ " prefixes that misalign labels)
+    preset_menu, _t_acts, _a_acts, _c_act, _m_act = win._build_preset_preview_menu()
+    for act in preset_menu.actions():
+        if act.isSeparator():
+            continue
+        assert "✓" not in act.text()
+        assert not act.text().startswith(" ")
+        assert not act.icon().isNull()
+        if act.menu() is not None:
+            for sub_act in act.menu().actions():
+                if sub_act.isSeparator():
+                    continue
+                assert "✓" not in sub_act.text()
+                assert not sub_act.text().startswith(" ")
+                assert not sub_act.icon().isNull()
+    preset_menu.deleteLater()
+
     # Persisted sidebar_visible across reloads
     assert load_settings(path=tmp_path / "settings.json").sidebar_visible is True
-
-    # Scheme B: visible sidebar omits Dark/Light toggle button (shim remains hidden for legacy tests)
-    assert win.theme_btn.isVisible() is False
 
     # Theme & accent changes apply and persist immediately (no pending Apply/Revert bar)
     assert not hasattr(win, "apply_theme_btn")
     assert not hasattr(win, "revert_theme_btn")
-    win.theme_btn.click()  # system -> light (persists immediately)
+    win._cycle_theme_mode()  # system -> light (persists immediately)
     app.processEvents()
     assert win.settings.theme_mode == "light"
     assert load_settings(path=tmp_path / "settings.json").theme_mode == "light"
@@ -751,22 +770,7 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     win.set_mode("gd")
     app.processEvents()
 
-    # Antigravity-inspired compact Brand App Menu + zero duplicated icons
-    app_menu = win._build_app_menu()
-    app_labels = [act.text() for act in app_menu.actions() if not act.isSeparator()]
-    assert app_labels == [
-        "開啟本地音檔...",
-        "開啟批次資料夾...",
-        "開啟輸出資料夾",
-        "指令面板",
-        "設定",
-        f"Version {APP_VERSION}",
-        "檢查更新",
-        "退出",
-    ]
-    assert len(win._app_menu_icon_names) == len(set(win._app_menu_icon_names)) == 7
-    assert "terminal" in win._app_menu_icon_names
-    assert "search" not in win._app_menu_icon_names
+    # Distinct vector glyphs across core UI icons
     glyph_names = (
         "terminal",
         "file_audio",
@@ -791,16 +795,17 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
         assert any(raw), f"empty glyph: {gname}"
         rendered_bytes.append(raw)
     assert len(rendered_bytes) == len(set(rendered_bytes))
-    ver_act = next(act for act in app_menu.actions() if act.text() == f"Version {APP_VERSION}")
-    assert ver_act.isEnabled() is False
 
     # Smooth collapse/expand transition animations (sidebar, inspector drawer with true clipping below 440px, more_tags accordion)
-    def _wait_anim_done(attr_name: str, *, sample_widget=None, timeout_ms: int = 1200) -> list[int]:
+    def _wait_anim_done(attr_name: str, *, sample_widget=None, check_brand: bool = False, timeout_ms: int = 1200) -> list[int]:
         widths: list[int] = []
         elapsed = 0
         while getattr(win, attr_name) is not None and elapsed < timeout_ms:
             if sample_widget is not None:
                 widths.append(sample_widget.width())
+            if check_brand:
+                assert win.brand_header_wrap.isVisible() is True
+                assert win.nav_logo_label.mapTo(win, QPoint(0, 0)).x() == brand_x_before
             QTest.qWait(20)
             elapsed += 20
         assert getattr(win, attr_name) is None, f"{attr_name} did not finish within {timeout_ms}ms"
@@ -809,16 +814,16 @@ def test_flux_ui_widgets_sidebar_queue_and_palette(tmp_path: Path, monkeypatch) 
     insp_w_anim = win.inspector_pane.width()
     win.toggle_sidebar(animate=True)
     assert win._sidebar_anim is not None
-    nav_mid = _wait_anim_done("_sidebar_anim", sample_widget=win.nav_sidebar)
-    assert any(56 < w < 192 for w in nav_mid), nav_mid
-    assert win.nav_sidebar.width() == 56
+    nav_mid = _wait_anim_done("_sidebar_anim", sample_widget=win.nav_sidebar, check_brand=True)
+    assert any(NAV_COLLAPSED_WIDTH < w < NAV_EXPANDED_WIDTH for w in nav_mid), nav_mid
+    assert win.nav_sidebar.width() == NAV_COLLAPSED_WIDTH
     assert abs(win.inspector_pane.width() - insp_w_anim) <= 1
 
     win.toggle_sidebar(animate=True)
     assert win._sidebar_anim is not None
-    nav_exp_mid = _wait_anim_done("_sidebar_anim", sample_widget=win.nav_sidebar)
-    assert any(56 < w < 192 for w in nav_exp_mid), nav_exp_mid
-    assert win.nav_sidebar.width() == 192
+    nav_exp_mid = _wait_anim_done("_sidebar_anim", sample_widget=win.nav_sidebar, check_brand=True)
+    assert any(NAV_COLLAPSED_WIDTH < w < NAV_EXPANDED_WIDTH for w in nav_exp_mid), nav_exp_mid
+    assert win.nav_sidebar.width() == NAV_EXPANDED_WIDTH
     assert abs(win.inspector_pane.width() - insp_w_anim) <= 1
 
     win._on_view_button_clicked(animate=True)

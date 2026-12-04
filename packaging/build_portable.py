@@ -1,4 +1,4 @@
-"""Build a portable Windows onedir zip archive and SHA-256 checksum for Music Tool Box."""
+"""Build a portable Windows onedir zip archive and SHA-256 checksum for Music Toolbox."""
 
 from __future__ import annotations
 
@@ -12,9 +12,9 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SPEC_PATH = REPO_ROOT / "packaging" / "MusicToolBox.spec"
+SPEC_PATH = REPO_ROOT / "packaging" / "MusicToolbox.spec"
 DIST_ROOT = REPO_ROOT / "dist"
-BUNDLE_DIR = DIST_ROOT / "MusicToolBox"
+BUNDLE_DIR = DIST_ROOT / "MusicToolbox"
 NOTICE_FILES = ("LICENSE", "THIRD-PARTY-NOTICES.md", "README.md")
 
 
@@ -55,7 +55,7 @@ def build_portable(
         if src.is_file():
             shutil.copy2(src, BUNDLE_DIR / fname)
 
-    zip_name = f"MusicToolBox-v{clean_ver}-win64-portable.zip"
+    zip_name = f"MusicToolbox-v{clean_ver}-win64-portable.zip"
     zip_path = DIST_ROOT / zip_name
     sha_path = DIST_ROOT / f"{zip_name}.sha256"
 
@@ -63,7 +63,7 @@ def build_portable(
         for file_path in sorted(BUNDLE_DIR.rglob("*")):
             if not file_path.is_file():
                 continue
-            arcname = Path("MusicToolBox") / file_path.relative_to(BUNDLE_DIR)
+            arcname = Path("MusicToolbox") / file_path.relative_to(BUNDLE_DIR)
             zf.write(file_path, arcname=arcname.as_posix())
 
     digest = hashlib.sha256(zip_path.read_bytes()).hexdigest()
@@ -82,9 +82,9 @@ def build_portable(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Build portable Windows zip for Music Tool Box.")
+    parser = argparse.ArgumentParser(description="Build portable Windows zip for Music Toolbox.")
     parser.add_argument("--version", default=read_pyproject_version(), help="Release version string without leading v")
-    parser.add_argument("--skip-pyinstaller", action="store_true", help="Reuse existing dist/MusicToolBox folder")
+    parser.add_argument("--skip-pyinstaller", action="store_true", help="Reuse existing dist/MusicToolbox folder")
     parser.add_argument("--keep-build", action="store_true", help="Keep intermediate PyInstaller build/ directory")
     args = parser.parse_args(argv)
     build_portable(args.version, skip_pyinstaller=args.skip_pyinstaller, keep_build=args.keep_build)

@@ -224,12 +224,12 @@ def test_main_window_and_settings_smoke(tmp_path: Path, monkeypatch) -> None:
     Image.new("RGB", (64, 64), color=(215, 45, 50)).save(red_buf, format="JPEG")
     assert extract_cover_accent(blue_buf.getvalue(), is_dark=False) != extract_cover_accent(red_buf.getvalue(), is_dark=True)
 
-    win.theme_btn.click()  # system -> light
+    win._cycle_theme_mode()  # system -> light
     assert win.settings.theme_mode == "light"
-    win.theme_btn.click()  # light -> dark
+    win._cycle_theme_mode()  # light -> dark
     assert win.settings.theme_mode == "dark"
     assert win._is_dark is True
-    win.theme_btn.click()  # dark -> system
+    win._cycle_theme_mode()  # dark -> system
 
     # Local mode preview + Before/After tag diff banner
     monkeypatch.setattr(win.pipeline, "search_gd", lambda *a, **kw: [])

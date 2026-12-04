@@ -6,8 +6,10 @@ import math
 from functools import lru_cache
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
+
+from .theme import accent_fg_hex
 
 
 def _pen(color_hex: str, width: float = 1.65) -> QPen:
@@ -98,42 +100,6 @@ def _draw_glyph(p: QPainter, name: str, color_hex: str) -> None:
         path.closeSubpath()
         p.drawPath(path)
         p.drawEllipse(QPointF(cx, cy), 3.1, 3.1)
-
-    elif name == "sliders":
-        for y, knob_x in ((6.5, 9.0), (12.0, 15.0), (17.5, 10.5)):
-            p.drawLine(QPointF(4.0, y), QPointF(20.0, y))
-            p.setBrush(QColor(color_hex))
-            p.drawEllipse(QPointF(knob_x, y), 2.0, 2.0)
-            p.setBrush(Qt.BrushStyle.NoBrush)
-
-    elif name == "sun":
-        p.drawEllipse(QPointF(12.0, 12.0), 4.0, 4.0)
-        for dx, dy, ox, oy in (
-            (0, -6.8, 0, -9.2),
-            (0, 6.8, 0, 9.2),
-            (-6.8, 0, -9.2, 0),
-            (6.8, 0, 9.2, 0),
-            (-4.8, -4.8, -6.5, -6.5),
-            (4.8, -4.8, 6.5, -6.5),
-            (-4.8, 4.8, -6.5, 6.5),
-            (4.8, 4.8, 6.5, 6.5),
-        ):
-            p.drawLine(QPointF(12.0 + dx, 12.0 + dy), QPointF(12.0 + ox, 12.0 + oy))
-
-    elif name == "moon":
-        path = QPainterPath()
-        path.moveTo(19.5, 13.8)
-        path.cubicTo(17.5, 18.0, 12.4, 20.0, 8.2, 18.0)
-        path.cubicTo(4.3, 16.2, 3.0, 11.4, 5.2, 7.6)
-        path.cubicTo(6.6, 5.2, 9.2, 3.9, 11.8, 4.0)
-        path.cubicTo(9.4, 6.5, 9.6, 10.6, 12.3, 13.0)
-        path.cubicTo(14.2, 14.7, 17.0, 15.0, 19.5, 13.8)
-        p.drawPath(path)
-
-    elif name == "monitor":
-        p.drawRoundedRect(QRectF(3.5, 4.5, 17.0, 11.5), 2.0, 2.0)
-        p.drawLine(QPointF(12.0, 16.0), QPointF(12.0, 19.5))
-        p.drawLine(QPointF(8.0, 19.5), QPointF(16.0, 19.5))
 
     elif name == "plus":
         p.drawLine(QPointF(12.0, 5.0), QPointF(12.0, 19.0))
@@ -359,15 +325,106 @@ def make_icon(name: str, color_hex: str, size: int = 18) -> QIcon:
     return QIcon(make_pixmap(name, color_hex, size=size))
 
 
+def make_text_check_icon(normal_hex: str, active_hex: str, size: int = 16) -> QIcon:
+    """Render the original crisp '✓' checkmark glyph centered in a fixed HiDPI icon slot."""
+    dpr = 2
+
+    def _render(color_hex: str) -> QPixmap:
+        pm = QPixmap(size * dpr, size * dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        pm.setDevicePixelRatio(float(dpr))
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        font = QFont("Microsoft JhengHei UI")
+        font.setPixelSize(max(12, size - 2))
+        p.setFont(font)
+        p.setPen(QColor(color_hex))
+        p.drawText(QRectF(0.0, 0.0, float(size), float(size)), Qt.AlignmentFlag.AlignCenter, "✓")
+        p.end()
+        return pm
+
+    icon = QIcon()
+    icon.addPixmap(_render(normal_hex), QIcon.Mode.Normal)
+    icon.addPixmap(_render(active_hex), QIcon.Mode.Active)
+    return icon
+
+
+def make_blank_icon(width: int = 14, height: int | None = None) -> QIcon:
+    """Return a transparent HiDPI placeholder icon so menu labels share one exact left gutter."""
+    h = width if height is None else height
+    dpr = 2
+    pm = QPixmap(max(1, width * dpr), max(1, h * dpr))
+    pm.fill(Qt.GlobalColor.transparent)
+    pm.setDevicePixelRatio(float(dpr))
+    return QIcon(pm)
+
+
+def make_color_dot_icon(color_hex: str, size: int = 12) -> QIcon:
+    """Create a crisp 2x circular color dot icon for menus, pills, and custom pickers."""
+    dpr = 2
+    px = size * dpr
+    pm = QPixmap(px, px)
+    pm.fill(Qt.GlobalColor.transparent)
+    pm.setDevicePixelRatio(float(dpr))
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    margin = 1.0
+    diam = float(size) - margin * 2.0
+    p.setPen(QPen(QColor(0, 0, 0, 42), 0.75))
+    p.setBrush(QColor(color_hex))
+    p.drawEllipse(QRectF(margin, margin, diam, diam))
+    p.end()
+    return QIcon(pm)
+
+
+def make_menu_color_dot_icon(
+    color_hex: str,
+    *,
+    checked: bool = False,
+    size: int = 16,
+) -> QIcon:
+    """Create a 16x16 square color dot menu icon with an embedded high-contrast check when active."""
+    dpr = 2
+    pm = QPixmap(size * dpr, size * dpr)
+    pm.fill(Qt.GlobalColor.transparent)
+    pm.setDevicePixelRatio(float(dpr))
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    diam = float(size) - (2.0 if checked else 4.0)
+    offset = (float(size) - diam) / 2.0
+    p.setPen(QPen(QColor(0, 0, 0, 56), 0.75))
+    p.setBrush(QColor(color_hex))
+    p.drawEllipse(QRectF(offset, offset, diam, diam))
+    if checked:
+        fg = QColor(accent_fg_hex(color_hex))
+        pen = QPen(fg)
+        pen.setWidthF(1.75)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        s = float(size)
+        p.drawLine(QPointF(s * 0.30, s * 0.52), QPointF(s * 0.44, s * 0.67))
+        p.drawLine(QPointF(s * 0.44, s * 0.67), QPointF(s * 0.71, s * 0.36))
+    p.end()
+    return QIcon(pm)
+
+
 def load_rounded_icon_pixmap(icon_path: Path, size: int = 24, radius: int | None = None) -> QPixmap:
-    """Load an app icon at HiDPI resolution and clip cleanly to rounded corners."""
+    """Load an app icon at HiDPI optical resolution and clip cleanly to rounded corners."""
     dpr = 2
     target_px = max(16, size * dpr)
     src = QPixmap(str(icon_path))
     if src.isNull() or src.width() < target_px:
-        fallback = QIcon(str(icon_path)).pixmap(256, 256)
-        if not fallback.isNull():
-            src = fallback
+        ic = QIcon(str(icon_path))
+        optical = ic.pixmap(QSize(target_px, target_px), 1.0)
+        if not optical.isNull() and optical.width() >= target_px:
+            src = optical
+        else:
+            fallback = ic.pixmap(QSize(256, 256), 1.0)
+            if not fallback.isNull():
+                src = fallback
     if src.isNull():
         return QPixmap()
 

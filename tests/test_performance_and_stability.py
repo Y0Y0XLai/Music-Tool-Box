@@ -15,8 +15,8 @@ import pytest
 from LDDC.common.models import Artist, LyricInfo, Lyrics, LyricsData, LyricsLine, LyricsType, LyricsWord, SongInfo, Source
 from PIL import Image
 from PySide6.QtCore import QPoint, QPointF, Qt
-from PySide6.QtGui import QColor, QWheelEvent
-from PySide6.QtWidgets import QApplication
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QWheelEvent
+from PySide6.QtWidgets import QApplication, QHeaderView
 
 from music_toolbox import lyrics_service
 from music_toolbox.config import clear_app_caches
@@ -335,7 +335,7 @@ def test_temp_icon_pruning_and_update_package_cleanup(tmp_path: Path) -> None:
     upd_dir.mkdir()
     zip_path = upd_dir / "pkg.zip"
     with zipfile.ZipFile(zip_path, "w") as zf:
-        zf.writestr("MusicToolBox/MusicToolBox.exe", b"EXE")
+        zf.writestr("MusicToolbox/MusicToolbox.exe", b"EXE")
     app_root = tmp_path / "app"
     app_root.mkdir()
     script = install_update_and_restart(
@@ -403,17 +403,19 @@ def test_audio_source_switcher_table_highlight_sync_and_cache_cleanup(tmp_path: 
         win.apply_bundle_to_ui(bundle)
         app.processEvents()
 
+        from music_toolbox.ui.widgets import SafeComboBox
+
+        assert isinstance(win.quality_badge, SafeComboBox)
         assert win.quality_badge.has_dropdown is True
         assert win.quality_badge.property("hasDropdown") == "true"
         assert win.quality_badge.property("qualityState") == "hi_res"
         assert win.quality_badge.option_count() == 2
         assert "24-bit 無損" in win.quality_badge.text()
         assert "(JOOX)" in win.quality_badge.text()
-        menu = win.quality_badge.build_menu()
-        menu_texts = [act.text() for act in menu.actions()]
-        assert len(menu_texts) == 2
-        assert any("(JOOX)" in txt and "24-bit 無損" in txt for txt in menu_texts)
-        assert any("(網易雲)" in txt and "16-bit FLAC" in txt for txt in menu_texts)
+        option_texts = [win.quality_badge.option_text(i) for i in range(win.quality_badge.option_count())]
+        assert len(option_texts) == 2
+        assert any("(JOOX)" in txt and "24-bit 無損" in txt for txt in option_texts)
+        assert any("(網易雲)" in txt and "16-bit FLAC" in txt for txt in option_texts)
         assert win.selection_note_label.isVisible() is True
         assert "已自動擇優" in win.selection_note_label.text()
         assert win.candidate_table.currentRow() == 1
@@ -541,8 +543,19 @@ def test_audio_source_switcher_table_highlight_sync_and_cache_cleanup(tmp_path: 
         _send_wheel(win.preview_slider)
         assert win.preview_slider.value() == 400
 
+        # QualityBadgeButton shares SafeComboBox's wheel guard & translucent ComboPopupContainer
+        qb_before = win.quality_badge.current_index()
+        _send_wheel(win.quality_badge)
+        assert win.quality_badge.current_index() == qb_before
+        win.quality_badge._configure_popup_frame()
+        qb_container = win.quality_badge.view().parentWidget()
+        assert qb_container is not None
+        assert qb_container.objectName() == "ComboPopupContainer"
+        assert qb_container.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground) is True
+
         # StyledMenu uses translucent frameless flags so rounded borders never clip corners
-        assert menu.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground) is True
+        theme_menu, *_ = win._build_preset_preview_menu()
+        assert theme_menu.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground) is True
 
         # SettingsDialog About category exposes cache cleanup button, searchability & wheel-safe controls
         dlg = SettingsDialog(win.settings, parent=win)
@@ -578,4 +591,445 @@ def test_audio_source_switcher_table_highlight_sync_and_cache_cleanup(tmp_path: 
     assert list(icons_dir.iterdir()) == []
     assert list(upd_dir.iterdir()) == []
     assert keep_file.read_text(encoding="utf-8") == "safe"
+
+
+def test_toolbar_alignment_fixed_search_table_nowrap_skeleton_and_mode_isolation(tmp_path: Path, monkeypatch) -> None:
+    app = _get_app()
+    win = MainWindow(
+        settings=AppSettings(
+            output_dir=str(tmp_path / "out"),
+            theme_mode="dark",
+            theme_preset="oled",
+            adaptive_accent=False,
+            ui_font_size=14,
+            sidebar_visible=True,
+        ),
+        settings_path=tmp_path / "settings.json",
+        tasks_path=tmp_path / "tasks.json",
+    )
+    win.resize(1080, 720)
+    win.show()
+    app.processEvents()
+    try:
+        # 1. Full-height sidebar + static [Icon] Music Toolbox brand (no dropdown) + centered toggle/nav icon alignment
+        assert win.windowTitle() == "Music Toolbox"
+        assert not hasattr(win, "app_menu_btn")
+        assert win.nav_sidebar.mapTo(win, QPoint(0, 0)) == QPoint(0, 0)
+        assert win.top_toolbar.mapTo(win, QPoint(0, 0)) == QPoint(win.nav_sidebar.width(), 0)
+        assert win.brand_header_wrap.isVisible() is True
+        assert win.brand_title_label.text() == "Music Toolbox"
+        toggle_cx = win.sidebar_toggle_btn.mapTo(win, QPoint(0, 0)).x() + win.sidebar_toggle_btn.width() / 2.0
+        exp_icon_cx = win.gd_mode_btn.icon_label.mapTo(win, QPoint(0, 0)).x() + win.gd_mode_btn.icon_label.width() / 2.0
+        brand_x_exp = win.nav_logo_label.mapTo(win, QPoint(0, 0)).x()
+        assert abs(exp_icon_cx - toggle_cx) <= 1.0
+        assert win.gd_mode_btn.title_label.isVisible() is True
+        win.toggle_sidebar(animate=False)
+        app.processEvents()
+        assert win.top_toolbar.mapTo(win, QPoint(0, 0)) == QPoint(win.nav_sidebar.width(), 0)
+        assert win.brand_header_wrap.isVisible() is True
+        assert win.nav_logo_label.mapTo(win, QPoint(0, 0)).x() == brand_x_exp
+        col_icon_cx = win.gd_mode_btn.icon_label.mapTo(win, QPoint(0, 0)).x() + win.gd_mode_btn.icon_label.width() / 2.0
+        assert abs(col_icon_cx - toggle_cx) <= 1.0
+        assert win.gd_mode_btn.title_label.isVisible() is True
+        win.toggle_sidebar(animate=False)
+        app.processEvents()
+
+        # 2. Search box stays at the exact same (x, y, w, h) across all 4 modes and sidebar toggles
+        rects = []
+        for mode_name, attr in (
+            ("gd", "gd_search_box"),
+            ("local", "local_search_box"),
+            ("batch", "batch_search_box"),
+            ("queue", "queue_search_box"),
+        ):
+            win.set_mode(mode_name)
+            app.processEvents()
+            box = getattr(win, attr)
+            pos = box.mapTo(win, QPoint(0, 0))
+            rects.append((pos.x(), pos.y(), box.width(), box.height()))
+        assert len(set(rects)) == 1, f"Search box jumped across modes: {rects}"
+        win.set_mode("gd")
+        app.processEvents()
+        gd_rect_expanded = (
+            win.gd_search_box.mapTo(win, QPoint(0, 0)).x(),
+            win.gd_search_box.mapTo(win, QPoint(0, 0)).y(),
+            win.gd_search_box.width(),
+            win.gd_search_box.height(),
+        )
+        win.toggle_sidebar(animate=False)
+        app.processEvents()
+        gd_rect_collapsed = (
+            win.gd_search_box.mapTo(win, QPoint(0, 0)).x(),
+            win.gd_search_box.mapTo(win, QPoint(0, 0)).y(),
+            win.gd_search_box.width(),
+            win.gd_search_box.height(),
+        )
+        assert gd_rect_collapsed == gd_rect_expanded
+        win.toggle_sidebar(animate=False)
+        app.processEvents()
+
+        # 3. Tables disable word wrap, keep 來源/版本 unclipped at 14px, and allow resizing 歌曲 column
+        for tbl in (win.candidate_table, win.batch_table, win.queue_table):
+            assert tbl.wordWrap() is False
+        t1 = GDTrack(id="1", name="Starboy (Explicit)", artists=["The Weeknd"], album="Starboy", pic_id="", lyric_id="", source="netease")
+        t2 = GDTrack(id="2", name="Starboy (Live)", artists=["The Weeknd"], album="Live", pic_id="", lyric_id="", source="joox", is_variant_penalized=True)
+        win.populate_candidates([t1, t2])
+        app.processEvents()
+
+        f14 = QFont(win.candidate_table.font())
+        f14.setPixelSize(14)
+        fm14 = QFontMetrics(f14)
+        assert win.candidate_table.columnWidth(1) >= fm14.horizontalAdvance("網易雲") + 20
+        assert win.candidate_table.columnWidth(2) >= fm14.horizontalAdvance("錄音室原版") + 20
+        assert win.candidate_table.horizontalHeader().sectionResizeMode(0) == QHeaderView.ResizeMode.Interactive
+        # Attempting to crush col 1 below its single-line minimum clamps back up
+        min_src_w = win._cand_col_layout.min_width_for(1)
+        win.candidate_table.setColumnWidth(1, 20)
+        app.processEvents()
+        assert win.candidate_table.columnWidth(1) >= min_src_w
+        # Widening song column 0 succeeds without shrinking col 1 or col 2 below minimum, and shrinking snaps right edge flush (zero blank gap)
+        w1_before = win.candidate_table.columnWidth(1)
+        w2_before = win.candidate_table.columnWidth(2)
+        win.candidate_table.setColumnWidth(0, 360)
+        app.processEvents()
+        assert win.candidate_table.columnWidth(0) == 360
+        assert win.candidate_table.columnWidth(1) == w1_before
+        assert win.candidate_table.columnWidth(2) == w2_before
+        win.candidate_table.setColumnWidth(0, 180)
+        app.processEvents()
+        vp_w = win.candidate_table.viewport().width()
+        total_cols_w = sum(win.candidate_table.columnWidth(c) for c in range(3))
+        assert total_cols_w >= vp_w, f"Trailing blank gap on right: total={total_cols_w} < vp={vp_w}"
+        assert total_cols_w == vp_w
+        # Shrinking rightmost column (版本) also snaps right edge flush without trailing blank space
+        win.candidate_table.setColumnWidth(2, win._cand_col_layout.min_width_for(2))
+        app.processEvents()
+        assert sum(win.candidate_table.columnWidth(c) for c in range(3)) == win.candidate_table.viewport().width()
+
+        # 4. Search loading skeleton shows on stack index 2 and restores cleanly on finish / abort
+        blocker = threading.Event()
+        monkeypatch.setattr(win, "_load_candidate_bundle", lambda _tr: None)
+        monkeypatch.setattr(win.pipeline, "search_gd", lambda *a, **kw: (blocker.wait(1.0), [t1])[1])
+        win._start_search("Starboy", "auto")
+        app.processEvents()
+        assert win.cand_table_wrap.stack.currentIndex() == 2
+        assert win.cand_filter_bar.isVisible() is False
+        blocker.set()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and win.cand_table_wrap.stack.currentIndex() == 2:
+            app.processEvents()
+            time.sleep(0.02)
+        assert win.cand_table_wrap.stack.currentIndex() == 1
+        assert win.cand_filter_bar.isVisible() is True
+
+        # 5. GD Search and Local Repair do NOT share candidate list or inspector state
+        win.populate_candidates([t1, t2])
+        win.apply_bundle_to_ui(TrackBundle(selected_track=t1, cover=_make_cover()))
+        app.processEvents()
+        assert win.candidate_table.rowCount() == 2
+        assert win.title_edit.text() == "Starboy (Explicit)"
+
+        # Switching to local mode shows clean local empty state instead of GD search results
+        win.set_mode("local")
+        app.processEvents()
+        assert win.candidate_table.rowCount() == 0
+        assert win.cand_table_wrap.stack.currentIndex() == 0
+        assert win.cand_table_wrap.title_label.text() == "選擇或拖放音檔"
+        assert win.cand_filter_bar.isVisible() is False
+        assert win.title_edit.text() == ""
+        assert win.export_btn.isEnabled() is False
+
+        # Switching back to GD restores GD results and inspector intact
+        win.set_mode("gd")
+        app.processEvents()
+        assert win.candidate_table.rowCount() == 2
+        assert win.cand_table_wrap.stack.currentIndex() == 1
+        assert win.title_edit.text() == "Starboy (Explicit)"
+
+        # Loading a local file keeps its own separate candidates & inspector when round-tripping GD <-> Local
+        dummy_local = tmp_path / "Artist - Local Song.mp3"
+        dummy_local.write_bytes(b"")
+        t_local = GDTrack(id="loc1", name="Local Song", artists=["Artist"], album="Local Alb", pic_id="", lyric_id="", source="joox")
+        monkeypatch.setattr(win.pipeline, "search_gd", lambda *a, **kw: [t_local])
+        win.load_local_file(dummy_local)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and win._searching_mode is not None:
+            app.processEvents()
+            time.sleep(0.02)
+        win.apply_bundle_to_ui(TrackBundle(selected_track=t_local, local_audio_path=dummy_local))
+        app.processEvents()
+        assert win.candidate_table.rowCount() == 1
+        assert win.title_edit.text() == "Local Song"
+
+        win.set_mode("gd")
+        app.processEvents()
+        assert win.candidate_table.rowCount() == 2
+        assert win.title_edit.text() == "Starboy (Explicit)"
+
+        win.set_mode("local")
+        app.processEvents()
+        assert win.candidate_table.rowCount() == 1
+        assert win.title_edit.text() == "Local Song"
+
+        # 6. Batch cancel preserves folder/ready items, auto-unchecks unfinished, updates output count, resumes cleanly, & preserves rescan state
+        batch_dir = tmp_path / "BatchAlbum"
+        batch_dir.mkdir()
+        sub_dir = batch_dir / "Disc2"
+        sub_dir.mkdir()
+        f1 = batch_dir / "Artist - Track 1.flac"
+        f2 = batch_dir / "Artist - Track 2.flac"
+        f3 = batch_dir / "Artist - Track 3.flac"
+        f4 = sub_dir / "Artist - Bonus.flac"
+        for fp in (f1, f2, f3, f4):
+            fp.write_bytes(b"fLaC")
+
+        win.load_batch_folder(batch_dir)
+        app.processEvents()
+        assert win.export_btn.text() == "批次內嵌輸出（3）"
+        assert win.batch_match_btn.text() == "自動匹配"
+        assert win.batch_match_btn.property("ctaRole") == "primary"
+        assert win.pick_folder_btn.property("ctaRole") == "secondary"
+        assert win.batch_select_all_btn.text() == "取消全選"
+
+        # Simulate 1 matched (with original year/track preserved), 1 in-flight matching, 1 pending -> user cancels
+        b1 = TrackBundle(
+            selected_track=GDTrack(id="b1", name="Track 1", artists=["Artist"], album="Album", pic_id="", lyric_id="", source="joox"),
+            local_audio_path=f1,
+            original_meta={"track_number": "1", "year": "2023", "album_artist": "Artist"},
+        )
+        win.pipeline._populate_batch_item_from_bundle(win._batch_items[0], b1)
+        assert win._batch_items[0].edited_track_number == "1"
+        assert win._batch_items[0].edited_year == "2023"
+        assert win._batch_items[0].edited_album_artist == "Artist"
+        win._batch_items[1].status = "匹配中..."
+
+        win._handle_batch_cancelled("batch_match")
+        app.processEvents()
+        assert win._batch_folder == batch_dir
+        assert [it.checked for it in win._batch_items] == [True, False, False]
+        assert [it.status for it in win._batch_items] == ["已備妥", "待處理", "待處理"]
+        assert win.export_btn.text() == "批次內嵌輸出（1）"
+        assert win.batch_match_btn.text() == "繼續匹配"
+
+        # Toggling recursive preserves existing matched item & checked states while appending subfolder files
+        win.batch_recursive_cb.setChecked(True)
+        app.processEvents()
+        assert len(win._batch_items) == 4
+        assert win._batch_items[0].bundle is b1
+        assert win._batch_items[0].status == "已備妥"
+        assert win._batch_items[0].checked is True
+        assert win._batch_items[1].checked is False
+        assert win._batch_items[3].audio_path == f4
+
+        # Clicking 繼續匹配 resumes ONLY remaining pending items without overwriting ready item 0
+        resumed_paths: list[Path] = []
+
+        def fake_resume(items, **kwargs):
+            for it in items:
+                if it.checked and it.bundle is None:
+                    resumed_paths.append(it.audio_path)
+                    win.pipeline._populate_batch_item_from_bundle(
+                        it,
+                        TrackBundle(
+                            selected_track=GDTrack(id=it.audio_path.stem, name=it.audio_path.stem, artists=["Artist"], album="Album", pic_id="", lyric_id="", source="joox"),
+                            local_audio_path=it.audio_path,
+                        ),
+                    )
+            return (len(resumed_paths), 0)
+
+        monkeypatch.setattr(win.pipeline, "run_batch_match", fake_resume)
+        win._trigger_batch_match()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and win._workers.is_busy():
+            app.processEvents()
+            time.sleep(0.02)
+        app.processEvents()
+        assert f1 not in resumed_paths
+        assert set(resumed_paths) == {f2, f3, f4}
+        assert win.export_btn.text() == "批次內嵌輸出（4）"
+        assert win.batch_match_btn.text() == "自動匹配"
+        assert win.batch_match_btn.property("ctaRole") == "soft"
+
+        # Queue cancel resets stuck in-flight status cleanly
+        q_item = GDQueueItem(track=t1, status="下載中...", speed_bps=123456.0)
+        win._gd_queue = [q_item]
+        win._handle_queue_cancelled()
+        assert q_item.status == "已取消"
+        assert q_item.speed_bps == 0.0
+    finally:
+        win._quit_completely()
+
+
+def test_gd_custom_sources_quality_tiers_centering_accent_and_dialogs(tmp_path: Path, monkeypatch) -> None:
+    """Verify GD custom sources, 5-tier quality probing/sync, centered metadata cells, accent icons, and ThemedDialog."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+
+    from music_toolbox.config import load_settings, save_settings
+    from music_toolbox.models import AppSettings, CloseBehavior, CoverArt, GDQueueItem, GDTrack
+    from music_toolbox.pipeline import MusicPipeline
+    from music_toolbox.ui.dialogs import (
+        CloseConfirmDialog,
+        CoverLightboxDialog,
+        GDCustomSourceDialog,
+        UpdateDialog,
+    )
+    from music_toolbox.ui.main_window import MainWindow
+    from music_toolbox.ui.settings_dialog import SettingsDialog
+    from music_toolbox.ui.widgets import (
+        ROLE_ICON_COLOR,
+        CommandPaletteDialog,
+        ThemedDialog,
+    )
+
+    # 1. Config persistence & effective_strict_24bit semantics
+    cfg_path = tmp_path / "settings.json"
+    s0 = AppSettings(
+        output_dir=str(tmp_path / "out"),
+        gd_source_mode="custom",
+        gd_custom_sources=["joox", "bilibili", "qobuz", "joox"],
+        gd_audio_br=320,
+        strict_24bit_only=True,
+    )
+    assert s0.effective_strict_24bit is False
+    assert AppSettings(strict_24bit_only=True, gd_audio_br=999).effective_strict_24bit is True
+    save_settings(s0, path=cfg_path)
+    loaded = load_settings(path=cfg_path)
+    assert loaded.gd_source_mode == "custom"
+    assert loaded.gd_custom_sources == ["joox", "bilibili", "qobuz"]
+    assert loaded.gd_audio_br == 320
+    assert loaded.effective_strict_24bit is False
+
+    # 2. Pipeline resolve_search_sources & target_br propagation
+    pipe = MusicPipeline(settings=loaded)
+    assert pipe.resolve_search_sources("auto") == ["joox", "netease"]
+    assert pipe.resolve_search_sources("joox") == ["joox"]
+    assert pipe.resolve_search_sources("custom") == ["joox", "bilibili", "qobuz"]
+    assert pipe.resolve_search_sources("custom", custom_sources=["TIDAL", "apple", "tidal"]) == ["tidal", "apple"]
+    assert pipe.resolve_search_sources("custom", custom_sources=[]) == ["joox", "netease"]
+
+    seen_brs: list[int] = []
+
+    def fake_probe_track(track, *, br=999, cancel_event=None, wait_cb=None):
+        seen_brs.append(int(br))
+        return track
+
+    monkeypatch.setattr(pipe.gd_client, "probe_track_audio", fake_probe_track)
+    t_bili = GDTrack(
+        id="bv1",
+        name="群青",
+        artists=["YOASOBI"],
+        album="群青",
+        pic_id="",
+        lyric_id="",
+        source="bilibili",
+    )
+    pipe.resolve_best_version(t_bili, [t_bili], strict_24bit=True)
+    assert seen_brs == [320]
+    pipe.close()
+
+    # 3. All 6 modal dialogs share a single ThemedDialog base class
+    for dlg_cls in (
+        CoverLightboxDialog,
+        UpdateDialog,
+        CloseConfirmDialog,
+        GDCustomSourceDialog,
+        SettingsDialog,
+        CommandPaletteDialog,
+    ):
+        assert issubclass(dlg_cls, ThemedDialog)
+
+    # 4. GUI checks: GDCustomSourceDialog, SettingsDialog sync, MainWindow toolbar/pills, centering, accent icons, close restore
+    app = QApplication.instance() or QApplication([])
+    settings = AppSettings(
+        output_dir=str(tmp_path / "out"),
+        strict_24bit_only=True,
+        gd_audio_br=999,
+        close_behavior=CloseBehavior.EXIT,
+    )
+    win = MainWindow(settings=settings, settings_path=tmp_path / "win_settings.json")
+    try:
+        win.resize(1200, 760)
+        win.show()
+        app.processEvents()
+
+        # GDCustomSourceDialog selection, extra tokens, validation & reset
+        gd_dlg = GDCustomSourceDialog(["joox", "bilibili", "embeat"], 320, win._palette, parent=win)
+        assert gd_dlg.selected_sources() == ["joox", "bilibili", "embeat"]
+        assert gd_dlg.selected_br() == 320
+        assert gd_dlg.ok_btn.isEnabled() is True
+        gd_dlg._reset_defaults()
+        assert gd_dlg.selected_sources() == ["joox", "netease"]
+        assert gd_dlg.selected_br() == 999
+        for cb in gd_dlg._source_checks.values():
+            cb.setChecked(False)
+        assert gd_dlg.ok_btn.isEnabled() is False
+        gd_dlg.close()
+
+        # SettingsDialog quality <-> strict_24bit mutual sync
+        s_dlg = SettingsDialog(win.settings, parent=win)
+        assert s_dlg.strict_24bit_cb.isChecked() is True
+        s_dlg.gd_quality_combo.setCurrentIndex(s_dlg.gd_quality_combo.findData(320))
+        app.processEvents()
+        assert s_dlg.strict_24bit_cb.isChecked() is False
+        s_dlg.strict_24bit_cb.setChecked(True)
+        app.processEvents()
+        assert int(s_dlg.gd_quality_combo.currentData()) == 999
+        s_dlg.close()
+
+        # MainWindow toolbar gd_quality_combo <-> 24-bit guard sync
+        assert win.settings.effective_strict_24bit is True
+        win.gd_quality_combo.setCurrentIndex(win.gd_quality_combo.findData(192))
+        app.processEvents()
+        assert win.settings.gd_audio_br == 192
+        assert win.settings.strict_24bit_only is False
+        assert win.status_24bit_pill.property("active") == "false"
+
+        win._toggle_24bit_guard()
+        app.processEvents()
+        assert win.settings.strict_24bit_only is True
+        assert win.settings.gd_audio_br == 999
+        assert int(win.gd_quality_combo.currentData()) == 999
+        assert win.status_24bit_pill.property("active") == "true"
+
+        # Dynamic source filter pills + centered 來源 / 版本 cells
+        t_jx = GDTrack(id="jx1", name="Song A", artists=["Artist"], album="Alb", pic_id="", lyric_id="", source="joox")
+        win.populate_candidates([t_jx, t_bili])
+        app.processEvents()
+        assert win.candidate_table.item(0, 1).textAlignment() == int(Qt.AlignmentFlag.AlignCenter)
+        assert win.candidate_table.item(0, 2).textAlignment() == int(Qt.AlignmentFlag.AlignCenter)
+        assert win.candidate_table.item(1, 1).text() == "B 站"
+
+        # Batch table: centered 歌詞 / 狀態 cells + accent icon color for imported songs
+        b_dir = tmp_path / "BatchTheme"
+        b_dir.mkdir()
+        (b_dir / "Artist - Track.flac").write_bytes(b"fLaC")
+        win.load_batch_folder(b_dir)
+        app.processEvents()
+        assert win.batch_table.item(0, 1).data(ROLE_ICON_COLOR) == "accent"
+        assert win.batch_table.item(0, 2).textAlignment() == int(Qt.AlignmentFlag.AlignCenter)
+        assert win.batch_table.item(0, 3).textAlignment() == int(Qt.AlignmentFlag.AlignCenter)
+
+        # Queue table: centered 音源/音質 & 時間 cells + accent icon color for pending item
+        win._gd_queue = [GDQueueItem(track=t_jx, status="排隊中")]
+        win._refresh_queue_table()
+        app.processEvents()
+        assert win.queue_table.item(0, 0).data(ROLE_ICON_COLOR) == "accent"
+        assert win.queue_table.item(0, 1).textAlignment() == int(Qt.AlignmentFlag.AlignCenter)
+        assert win.queue_table.item(0, 4).textAlignment() == int(Qt.AlignmentFlag.AlignCenter)
+
+        # Close prompt brings background/minimized window to foreground before exec()
+        from music_toolbox.ui import main_window as mw_mod
+
+        front_calls: list[object] = []
+        monkeypatch.setattr(win, "isActiveWindow", lambda: False)
+        monkeypatch.setattr(mw_mod, "bring_window_to_front", lambda w: front_calls.append(w))
+        monkeypatch.setattr(CloseConfirmDialog, "exec", lambda self: CloseConfirmDialog.DialogCode.Rejected)
+        assert win._prompt_close_behavior(has_active_task=False, show_remember=True) == (None, False)
+        assert win in front_calls
+    finally:
+        win._quit_completely()
+        app.processEvents()
+
+        app.processEvents()
 

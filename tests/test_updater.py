@@ -48,8 +48,8 @@ def test_version_comparison_and_git_remote_detection(tmp_path: Path) -> None:
 def test_check_download_sha256_and_staging_script(tmp_path: Path) -> None:
     zip_path = tmp_path / "src.zip"
     with zipfile.ZipFile(zip_path, "w") as zf:
-        zf.writestr("MusicToolBox/MusicToolBox.exe", b"FAKE_EXE_PAYLOAD")
-        zf.writestr("MusicToolBox/CHANGELOG.md", b"# v0.2.0")
+        zf.writestr("MusicToolbox/MusicToolbox.exe", b"FAKE_EXE_PAYLOAD")
+        zf.writestr("MusicToolbox/CHANGELOG.md", b"# v0.2.0")
     pkg_bytes = zip_path.read_bytes()
     pkg_sha = hashlib.sha256(pkg_bytes).hexdigest()
 
@@ -60,17 +60,17 @@ def test_check_download_sha256_and_staging_script(tmp_path: Path) -> None:
                 200,
                 json={
                     "tag_name": "v0.2.0",
-                    "name": "Music Tool Box v0.2.0",
+                    "name": "Music Toolbox v0.2.0",
                     "body": "- OLED 純黑主題\n- 獨立封面與歌詞下載",
                     "html_url": "https://github.com/octocat/music-tool-box/releases/tag/v0.2.0",
                     "assets": [
                         {
-                            "name": "MusicToolBox-v0.2.0-win64-portable.zip",
+                            "name": "MusicToolbox-v0.2.0-win64-portable.zip",
                             "browser_download_url": "https://downloads.invalid/app.zip",
                             "size": len(pkg_bytes),
                         },
                         {
-                            "name": "MusicToolBox-v0.2.0-win64-portable.zip.sha256",
+                            "name": "MusicToolbox-v0.2.0-win64-portable.zip.sha256",
                             "browser_download_url": "https://downloads.invalid/app.zip.sha256",
                             "size": 72,
                         },
@@ -80,7 +80,7 @@ def test_check_download_sha256_and_staging_script(tmp_path: Path) -> None:
         if url == "https://downloads.invalid/app.zip":
             return httpx.Response(200, content=pkg_bytes, headers={"Content-Length": str(len(pkg_bytes))})
         if url == "https://downloads.invalid/app.zip.sha256":
-            return httpx.Response(200, text=f"{pkg_sha}  MusicToolBox-v0.2.0-win64-portable.zip\n")
+            return httpx.Response(200, text=f"{pkg_sha}  MusicToolbox-v0.2.0-win64-portable.zip\n")
         return httpx.Response(404)
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
@@ -129,7 +129,7 @@ def test_check_download_sha256_and_staging_script(tmp_path: Path) -> None:
     )
     assert script_path.is_file()
     script_txt = script_path.read_text(encoding="utf-8-sig")
-    assert "MusicToolBox.exe" in script_txt
+    assert "MusicToolbox.exe" in script_txt
     assert "'settings.json'" in script_txt
     assert "'output'" in script_txt
     assert "CreateNoWindow = $true" in script_txt
@@ -167,8 +167,8 @@ def test_version_single_source_repo_resolution_and_rate_limit(tmp_path: Path) ->
 def test_source_mode_rejects_frozen_binary_zip(tmp_path: Path) -> None:
     pkg = tmp_path / "portable.zip"
     with zipfile.ZipFile(pkg, "w") as zf:
-        zf.writestr("MusicToolBox/MusicToolBox.exe", b"BINARY")
-        zf.writestr("MusicToolBox/_internal/python312.dll", b"DLL")
+        zf.writestr("MusicToolbox/MusicToolbox.exe", b"BINARY")
+        zf.writestr("MusicToolbox/_internal/python312.dll", b"DLL")
 
     with pytest.raises(ValueError, match="git pull"):
         install_update_and_restart(
@@ -185,16 +185,16 @@ def test_windows_restart_script_replaces_internal_dir_without_nesting(tmp_path: 
     app_root = tmp_path / "app"
     (app_root / "_internal").mkdir(parents=True)
     (app_root / "output").mkdir(parents=True)
-    (app_root / "MusicToolBox.exe").write_bytes(b"OLD_EXE")
+    (app_root / "MusicToolbox.exe").write_bytes(b"OLD_EXE")
     (app_root / "_internal" / "old.dll").write_bytes(b"OLD_DLL")
     (app_root / "settings.json").write_text('{"keep": true}', encoding="utf-8")
     (app_root / "tasks.json").write_text('[{"id": 1}]', encoding="utf-8")
     (app_root / "output" / "song.flac").write_bytes(b"USER_MUSIC")
 
     staging_parent = tmp_path / "mtb_update_stage"
-    stage_root = staging_parent / "extract" / "MusicToolBox"
+    stage_root = staging_parent / "extract" / "MusicToolbox"
     (stage_root / "_internal").mkdir(parents=True)
-    (stage_root / "MusicToolBox.exe").write_bytes(b"NEW_EXE")
+    (stage_root / "MusicToolbox.exe").write_bytes(b"NEW_EXE")
     (stage_root / "_internal" / "new.dll").write_bytes(b"NEW_DLL")
     (stage_root / "LICENSE").write_bytes(b"GPL3")
     (stage_root / "settings.json").write_text('{"overwrite": "must_not_happen"}', encoding="utf-8")
@@ -224,7 +224,7 @@ def test_windows_restart_script_replaces_internal_dir_without_nesting(tmp_path: 
 
     assert relaunch_marker.is_file()
     assert relaunch_marker.read_text(encoding="utf-8") == "RELAUNCHED"
-    assert (app_root / "MusicToolBox.exe").read_bytes() == b"NEW_EXE"
+    assert (app_root / "MusicToolbox.exe").read_bytes() == b"NEW_EXE"
     assert (app_root / "_internal" / "new.dll").read_bytes() == b"NEW_DLL"
     assert not (app_root / "_internal" / "old.dll").exists()
     assert not (app_root / "_internal" / "_internal").exists()

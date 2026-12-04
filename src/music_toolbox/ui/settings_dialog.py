@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 from dataclasses import replace
-from typing import Any, Callable
+from typing import Callable
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -23,11 +23,19 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..config import clear_app_caches, get_resource_path
+from ..config import clear_app_caches, resolve_app_icon_path
 from ..formatting import format_bytes
-from ..models import AppSettings, CloseBehavior, FileConflictPolicy, LyricsStyle
+from ..models import (
+    GD_QUALITY_OPTIONS,
+    AppSettings,
+    CloseBehavior,
+    FileConflictPolicy,
+    LyricsStyle,
+    format_gd_sources_summary,
+)
 from ..pipeline import FILENAME_TEMPLATE_PRESETS, format_output_relative_path
 from ..updater import APP_VERSION, DEFAULT_GITHUB_REPO
+from .dialogs import GDCustomSourceDialog
 from .icons import load_rounded_icon_pixmap, make_icon
 from .theme import (
     UNIFIED_THEME_OPTIONS,
@@ -38,8 +46,7 @@ from .theme import (
     settings_from_theme_id,
     theme_id_from_settings,
 )
-from .widgets import AccentSwatchRow, SafeComboBox, SafeDoubleSpinBox, ToggleSwitch
-from .win_chrome import apply_windows_titlebar_theme
+from .widgets import AccentSwatchRow, SafeComboBox, SafeDoubleSpinBox, ThemedDialog, ToggleSwitch
 
 
 def _build_setting_row(
@@ -80,8 +87,8 @@ def _build_group_card(header_title: str, rows: list[QFrame]) -> QWidget:
     vbox.setSpacing(8)
 
     hdr = QLabel(header_title)
-    hdr.setObjectName("MutedLabel")
-    hdr.setStyleSheet("font-weight: 600; padding-left: 4px;")
+    hdr.setObjectName("SectionHeader")
+    hdr.setContentsMargins(4, 0, 0, 0)
     vbox.addWidget(hdr)
 
     card = QFrame()
@@ -95,7 +102,7 @@ def _build_group_card(header_title: str, rows: list[QFrame]) -> QWidget:
     return wrapper
 
 
-class SettingsDialog(QDialog):
+class SettingsDialog(ThemedDialog):
     """Categorized Apple-styled settings dialog with live theme preview and explicit Apply."""
 
     def __init__(
@@ -107,14 +114,6 @@ class SettingsDialog(QDialog):
         on_preview_theme: Callable[..., None] | None = None,
         on_check_updates: Callable[..., None] | None = None,
     ) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("設定")
-        self.setMinimumSize(860, 620)
-        self._base_settings = settings
-        self._accent_hex = accent_hex
-        self._preview_cb = on_preview_theme
-        self._check_updates_cb = on_check_updates
-
         is_dark = resolve_is_dark(settings.theme_mode, preset=settings.theme_preset)
         base_preset_pal = resolve_theme_palette(is_dark=is_dark, preset=settings.theme_preset)
         eff_accent = (
@@ -127,6 +126,13 @@ class SettingsDialog(QDialog):
             preset=settings.theme_preset,
             accent_hex=eff_accent,
         )
+        super().__init__(pal, parent)
+        self.setWindowTitle("設定")
+        self.setMinimumSize(860, 620)
+        self._base_settings = settings
+        self._accent_hex = accent_hex
+        self._preview_cb = on_preview_theme
+        self._check_updates_cb = on_check_updates
         self._pal = pal
 
         outer = QVBoxLayout(self)
@@ -233,10 +239,55 @@ class SettingsDialog(QDialog):
         tmpl_col.addWidget(self.filename_preview_label)
         self._update_filename_preview(settings.filename_template)
 
+        self._gd_custom_sources: list[str] = list(settings.gd_custom_sources)
+
+        gd_src_wrap = QWidget()
+        gd_src_wrap.setObjectName("TransparentWrap")
+        gd_src_col = QVBoxLayout(gd_src_wrap)
+        gd_src_col.setContentsMargins(0, 0, 0, 0)
+        gd_src_col.setSpacing(4)
+        gd_src_row = QHBoxLayout()
+        gd_src_row.setContentsMargins(0, 0, 0, 0)
+        gd_src_row.setSpacing(8)
+        self.gd_source_mode_combo = SafeComboBox()
+        self.gd_source_mode_combo.setMinimumWidth(190)
+        self.gd_source_mode_combo.setAccessibleName("預設 GD 搜尋音源")
+        self.gd_source_mode_combo.addItem("雙源擇優 (JOOX + 網易雲)", "auto")
+        self.gd_source_mode_combo.addItem("僅 JOOX", "joox")
+        self.gd_source_mode_combo.addItem("僅網易雲", "netease")
+        self.gd_source_mode_combo.addItem("自訂音源", "custom")
+        src_mode = settings.gd_source_mode if settings.gd_source_mode in ("auto", "joox", "netease", "custom") else "custom"
+        if settings.gd_source_mode not in ("auto", "joox", "netease", "custom"):
+            self._gd_custom_sources = [settings.gd_source_mode]
+        src_idx = self.gd_source_mode_combo.findData(src_mode)
+        self.gd_source_mode_combo.setCurrentIndex(src_idx if src_idx >= 0 else 0)
+        self.gd_source_mode_combo.currentIndexChanged.connect(self._sync_gd_custom_summary)
+
+        self.gd_custom_sources_btn = QPushButton("自訂...")
+        self.gd_custom_sources_btn.setAccessibleName("選擇自訂 GD 搜尋音源")
+        self.gd_custom_sources_btn.clicked.connect(self._open_gd_custom_dialog)
+        gd_src_row.addWidget(self.gd_source_mode_combo)
+        gd_src_row.addWidget(self.gd_custom_sources_btn)
+        self.gd_custom_sources_label = QLabel("")
+        self.gd_custom_sources_label.setObjectName("MutedLabel")
+        gd_src_col.addLayout(gd_src_row)
+        gd_src_col.addWidget(self.gd_custom_sources_label)
+
+        self.gd_quality_combo = SafeComboBox()
+        self.gd_quality_combo.setMinimumWidth(200)
+        self.gd_quality_combo.setAccessibleName("GD 目標音質")
+        for br_val, full_lbl, _short_lbl in GD_QUALITY_OPTIONS:
+            self.gd_quality_combo.addItem(full_lbl, br_val)
+        q_idx = self.gd_quality_combo.findData(settings.gd_audio_br)
+        self.gd_quality_combo.setCurrentIndex(q_idx if q_idx >= 0 else 0)
+        self.gd_quality_combo.currentIndexChanged.connect(self._on_gd_quality_changed)
+
         self.strict_24bit_cb = ToggleSwitch()
         self.strict_24bit_cb.setAccessibleName("僅限下載 24-bit 無損 FLAC")
-        self.strict_24bit_cb.setChecked(settings.strict_24bit_only)
+        self.strict_24bit_cb.setChecked(settings.effective_strict_24bit)
+        self.strict_24bit_cb.toggled.connect(self._on_strict_24bit_toggled)
         self._switches.append(self.strict_24bit_cb)
+        self._sync_gd_custom_summary()
 
         self.interval_spin = SafeDoubleSpinBox()
         self.interval_spin.setMinimumWidth(120)
@@ -363,6 +414,16 @@ class SettingsDialog(QDialog):
             ],
         )
 
+        p1_r0 = _build_setting_row(
+            "預設搜尋音源",
+            gd_src_wrap,
+            description="可維持雙源擇優，或點「自訂...」勾選 B 站／Qobuz 等其他 GD 音源",
+        )
+        p1_r_q = _build_setting_row(
+            "GD 目標音質",
+            self.gd_quality_combo,
+            description="對應 GD API 128K / 192K / 320K / 16-bit / 24-bit 音質檔位",
+        )
         p1_r1 = _build_setting_row("僅限下載 24-bit 無損 FLAC", self.strict_24bit_cb, is_last=True)
         p1_r2 = _build_setting_row(
             "GD API 最小請求間隔",
@@ -376,7 +437,14 @@ class SettingsDialog(QDialog):
             "download",
             pal.text,
             [
-                ("音質把關", [(p1_r1, "24-bit 無損 FLAC 音質 限制")]),
+                (
+                    "GD 音源與音質",
+                    [
+                        (p1_r0, "GD 音源 來源 自訂 joox netease bilibili tencent kuwo tidal qobuz apple ytmusic spotify 網易雲 B站 QQ 酷我"),
+                        (p1_r_q, "GD 音質 位元率 128 192 320 740 999 16-bit 24-bit 高品 無損"),
+                        (p1_r1, "24-bit 無損 FLAC 音質 限制 鎖定"),
+                    ],
+                ),
                 ("連線節流", [(p1_r2, "GD API 請求 間隔 速率")]),
             ],
         )
@@ -460,10 +528,8 @@ class SettingsDialog(QDialog):
         icon_preview = QLabel()
         icon_preview.setFixedSize(40, 40)
         icon_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon_file = get_resource_path("packaging/icon.ico")
-        if not icon_file.is_file():
-            icon_file = get_resource_path("docs/images/icon.png")
-        if icon_file.is_file():
+        icon_file = resolve_app_icon_path()
+        if icon_file is not None:
             pm = load_rounded_icon_pixmap(icon_file, size=40, radius=10)
             if not pm.isNull():
                 icon_preview.setPixmap(pm)
@@ -485,7 +551,7 @@ class SettingsDialog(QDialog):
         p5_r2_hbox.addWidget(self.check_update_btn)
 
         p5_r1 = _build_setting_row(
-            f"Music Tool Box v{APP_VERSION}",
+            f"Music Toolbox v{APP_VERSION}",
             icon_preview,
             description="單檔化桌面音訊下載與標籤整合工具",
         )
@@ -533,7 +599,7 @@ class SettingsDialog(QDialog):
                 (
                     "應用程式與更新",
                     [
-                        (p5_r1, "版本 Music Tool Box about 關於"),
+                        (p5_r1, "版本 Music Toolbox about 關於"),
                         (p5_r2, "更新 update 檢查 下載 版本"),
                         (p5_r3, "自動 檢查 更新 啟動"),
                         (p5_r4, "GitHub repo 儲存庫 更新"),
@@ -587,16 +653,6 @@ class SettingsDialog(QDialog):
         self.accent_swatch_row.color_changed.connect(self._on_accent_swatch_changed)
         self.adaptive_accent_cb.toggled.connect(self._on_appearance_changed)
         self.font_size_combo.currentIndexChanged.connect(self._on_appearance_changed)
-
-    def showEvent(self, event: Any) -> None:
-        super().showEvent(event)
-        apply_windows_titlebar_theme(
-            self,
-            is_dark=self._pal.is_dark,
-            caption_hex=self._pal.chrome,
-            text_hex=self._pal.text,
-            border_hex=self._pal.hairline,
-        )
 
     def _update_filename_preview(self, tmpl: str) -> None:
         rel = format_output_relative_path(
@@ -673,13 +729,7 @@ class SettingsDialog(QDialog):
             accent_hex=eff_accent,
         )
         self._pal = pal
-        apply_windows_titlebar_theme(
-            self,
-            is_dark=pal.is_dark,
-            caption_hex=pal.chrome,
-            text_hex=pal.text,
-            border_hex=pal.hairline,
-        )
+        self.apply_titlebar_theme(pal)
         for sw in self._switches:
             sw.set_theme_colors(accent_hex=pal.accent, is_dark=pal.is_dark)
         self._refresh_nav_icons()
@@ -781,6 +831,49 @@ class SettingsDialog(QDialog):
         if matched_pages and self.page_stack.currentIndex() not in matched_pages:
             self.select_category(min(matched_pages))
 
+    def _sync_gd_custom_summary(self) -> None:
+        mode = str(self.gd_source_mode_combo.currentData() or "auto")
+        if mode == "custom":
+            summary = format_gd_sources_summary(self._gd_custom_sources, compact=False)
+            self.gd_custom_sources_label.setText(f"目前自訂：{summary}")
+            self.gd_custom_sources_label.setVisible(True)
+        else:
+            self.gd_custom_sources_label.setText("")
+            self.gd_custom_sources_label.setVisible(False)
+
+    def _open_gd_custom_dialog(self) -> None:
+        cur_br = int(self.gd_quality_combo.currentData() or 999)
+        dlg = GDCustomSourceDialog(
+            self._gd_custom_sources,
+            cur_br,
+            self._pal,
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._gd_custom_sources = dlg.selected_sources()
+            custom_idx = self.gd_source_mode_combo.findData("custom")
+            if custom_idx >= 0:
+                self.gd_source_mode_combo.setCurrentIndex(custom_idx)
+            q_idx = self.gd_quality_combo.findData(dlg.selected_br())
+            if q_idx >= 0:
+                self.gd_quality_combo.setCurrentIndex(q_idx)
+            self._sync_gd_custom_summary()
+
+    def _on_gd_quality_changed(self, _index: int) -> None:
+        br = int(self.gd_quality_combo.currentData() or 999)
+        if br != 999 and self.strict_24bit_cb.isChecked():
+            self.strict_24bit_cb.blockSignals(True)
+            self.strict_24bit_cb.setChecked(False)
+            self.strict_24bit_cb.blockSignals(False)
+
+    def _on_strict_24bit_toggled(self, checked: bool) -> None:
+        if checked and int(self.gd_quality_combo.currentData() or 999) != 999:
+            q_idx = self.gd_quality_combo.findData(999)
+            if q_idx >= 0:
+                self.gd_quality_combo.blockSignals(True)
+                self.gd_quality_combo.setCurrentIndex(q_idx)
+                self.gd_quality_combo.blockSignals(False)
+
     def _sync_ms_digits_enabled(self) -> None:
         style = self.lyrics_style_combo.currentData()
         self.ms_digits_combo.setEnabled(style != LyricsStyle.PLAIN_TEXT)
@@ -800,10 +893,16 @@ class SettingsDialog(QDialog):
         theme_id = str(self.theme_combo.currentData() or "system")
         mode, preset = settings_from_theme_id(theme_id)
         tmpl = self.filename_template_combo.currentText().strip() or "{artist} - {title}"
+        gd_source_mode = str(self.gd_source_mode_combo.currentData() or "auto")
+        gd_audio_br = int(self.gd_quality_combo.currentData() or 999)
+        strict_24bit = self.strict_24bit_cb.isChecked() and gd_audio_br == 999
         return replace(
             self._base_settings,
             output_dir=out_dir,
-            strict_24bit_only=self.strict_24bit_cb.isChecked(),
+            strict_24bit_only=strict_24bit,
+            gd_source_mode=gd_source_mode,
+            gd_custom_sources=list(self._gd_custom_sources),
+            gd_audio_br=gd_audio_br,
             lyrics_style=style,
             lrc_ms_digits=ms_digits,
             gd_min_interval_sec=round(self.interval_spin.value(), 1),

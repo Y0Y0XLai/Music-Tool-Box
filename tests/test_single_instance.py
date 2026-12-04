@@ -25,7 +25,7 @@ def test_single_instance_mutex_exclusivity_and_release() -> None:
     if sys.platform != "win32":
         return
 
-    key = f"MusicToolBox.UnitTest.{uuid.uuid4().hex}"
+    key = f"MusicToolbox.UnitTest.{uuid.uuid4().hex}"
     g1 = SingleInstanceGuard(key)
     g2 = SingleInstanceGuard(key)
     g3 = SingleInstanceGuard(key)

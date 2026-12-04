@@ -9,14 +9,15 @@ import threading
 import time
 from dataclasses import replace
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 
 from .audio_probe import parse_filename_query, read_local_audio_info
-from .formatting import SpeedTracker, format_bytes, format_speed
+from .formatting import SpeedTracker
 from .gd_client import DownloadCancelledError, GDClient
 from .lyrics_service import fetch_best_lyrics
 from .matcher import is_same_song, score_gd_candidate, select_best_audio_candidate
 from .models import (
+    GD_VALID_BRS,
     AppSettings,
     BatchItem,
     CoverArt,
@@ -25,6 +26,7 @@ from .models import (
     GDTrack,
     LyricResult,
     TrackBundle,
+    normalize_gd_source_id,
 )
 from .tagger import embed_all_metadata, sanitize_filename
 
@@ -186,6 +188,28 @@ class MusicPipeline:
     def close(self) -> None:
         self.gd_client.close()
 
+    def resolve_search_sources(
+        self,
+        source_mode: str = "auto",
+        custom_sources: Sequence[str] | None = None,
+    ) -> list[str]:
+        """Expand a toolbar/settings source mode into a deduplicated list of GD API source IDs."""
+        mode = str(source_mode or "auto").strip().lower()
+        if mode == "auto":
+            return list(self.gd_client.SUPPORTED_SOURCES)
+        if mode == "custom":
+            raw_list = custom_sources if custom_sources is not None else self.settings.gd_custom_sources
+            clean: list[str] = []
+            seen: set[str] = set()
+            for item in raw_list:
+                sid = normalize_gd_source_id(item)
+                if sid and sid not in seen:
+                    seen.add(sid)
+                    clean.append(sid)
+            return clean or list(self.gd_client.SUPPORTED_SOURCES)
+        sid = normalize_gd_source_id(mode)
+        return [sid] if sid else list(self.gd_client.SUPPORTED_SOURCES)
+
     def search_gd(
         self,
         keyword: str,
@@ -193,13 +217,25 @@ class MusicPipeline:
         expected_artist: str | None = None,
         expected_title: str | None = None,
         *,
+        custom_sources: Sequence[str] | None = None,
         cancel_event: threading.Event | None = None,
         wait_cb: Callable[[float], None] | None = None,
     ) -> list[GDTrack]:
-        """Search GD Studio public API and rank accurate matches."""
-        if source_mode == "auto":
-            return self.gd_client.search_both(
+        """Search GD Studio public API across default, single, or custom sources and rank matches."""
+        sources = self.resolve_search_sources(source_mode, custom_sources=custom_sources)
+        if len(sources) > 1:
+            if tuple(sources) == tuple(self.gd_client.SUPPORTED_SOURCES):
+                return self.gd_client.search_both(
+                    keyword,
+                    count=8,
+                    expected_artist=expected_artist,
+                    expected_title=expected_title,
+                    cancel_event=cancel_event,
+                    wait_cb=wait_cb,
+                )
+            return self.gd_client.search_sources(
                 keyword,
+                sources,
                 count=8,
                 expected_artist=expected_artist,
                 expected_title=expected_title,
@@ -209,7 +245,7 @@ class MusicPipeline:
 
         tracks = self.gd_client.search(
             keyword,
-            source=source_mode,
+            source=sources[0],
             count=10,
             cancel_event=cancel_event,
             wait_cb=wait_cb,
@@ -232,13 +268,19 @@ class MusicPipeline:
         all_candidates: list[GDTrack],
         strict_24bit: bool,
         *,
+        target_br: int | None = None,
         cancel_event: threading.Event | None = None,
         wait_cb: Callable[[float], None] | None = None,
     ) -> tuple[GDTrack, list[GDTrack], str]:
-        """Probe selected track and one counterpart from each other GD source to pick highest quality same song."""
+        """Probe selected track and one counterpart from each other GD source at the configured GD quality."""
+        br = target_br if target_br in GD_VALID_BRS else (
+            self.settings.gd_audio_br if self.settings.gd_audio_br in GD_VALID_BRS else 999
+        )
+        effective_strict = bool(strict_24bit and br == 999)
+
         probed_selected = self.gd_client.probe_track_audio(
             selected,
-            br=999,
+            br=br,
             cancel_event=cancel_event,
             wait_cb=wait_cb,
         )
@@ -254,7 +296,7 @@ class MusicPipeline:
                 continue
             probed_cand = self.gd_client.probe_track_audio(
                 cand,
-                br=999,
+                br=br,
                 cancel_event=cancel_event,
                 wait_cb=wait_cb,
             )
@@ -262,9 +304,9 @@ class MusicPipeline:
                 probed_list.append(probed_cand)
                 seen_sources.add(cand.source)
 
-        best = select_best_audio_candidate(probed_list, strict_24bit=strict_24bit)
+        best = select_best_audio_candidate(probed_list, strict_24bit=effective_strict)
         if best is None:
-            if strict_24bit:
+            if effective_strict:
                 note = "僅限 24-bit 無損已啟用：此曲目前未取得驗證 24-bit FLAC 音源"
             else:
                 note = "未取得可播放音訊連結"
@@ -273,8 +315,10 @@ class MusicPipeline:
         q_label = best.quality.quality_label() if best.quality else "未知音質"
         if best.source != selected.source or best.id != selected.id:
             note = f"已自動改選 {best.source_label} 同曲更高音質（{q_label}）"
-        else:
+        elif br == 999:
             note = f"已確認 {best.source_label} 最高音質（{q_label}）"
+        else:
+            note = f"已確認 {best.source_label} 音質（{q_label}）"
         return best, probed_list, note
 
     def _gd_lyric_fallback_factory(
@@ -319,7 +363,8 @@ class MusicPipeline:
         best_track, counterparts, note = self.resolve_best_version(
             selected,
             all_candidates,
-            strict_24bit=cfg.strict_24bit_only,
+            strict_24bit=cfg.effective_strict_24bit,
+            target_br=cfg.gd_audio_br,
             cancel_event=cancel_event,
             wait_cb=wait_cb,
         )
@@ -691,10 +736,14 @@ class MusicPipeline:
 
     @staticmethod
     def _populate_batch_item_from_bundle(item: BatchItem, bundle: TrackBundle) -> None:
+        orig = bundle.original_meta or {}
         item.bundle = bundle
         item.edited_title = bundle.selected_track.name
         item.edited_artist = bundle.selected_track.artist_str
         item.edited_album = bundle.selected_track.album
+        item.edited_track_number = item.edited_track_number or orig.get("track_number", "")
+        item.edited_year = item.edited_year or orig.get("year", "")
+        item.edited_album_artist = item.edited_album_artist or orig.get("album_artist", "")
         item.edited_lyrics = bundle.lyrics.text if bundle.lyrics else ""
         item.edited_cover = bundle.cover
         item.error = ""
@@ -861,7 +910,7 @@ class MusicPipeline:
                 item.status = "已完成"
                 ok += 1
             except DownloadCancelledError:
-                item.status = "已取消"
+                item.status = "已備妥" if item.bundle is not None else "待處理"
                 if item_cb:
                     item_cb(idx, item)
                 break
@@ -989,7 +1038,7 @@ class MusicPipeline:
         track = bundle.selected_track
         if not track.audio_url or track.quality is None:
             raise ValueError("此曲目沒有可下載的音訊串流")
-        if cfg.strict_24bit_only and not track.quality.is_24bit_lossless:
+        if cfg.effective_strict_24bit and not track.quality.is_24bit_lossless:
             raise ValueError(
                 f"已啟用「僅限 24-bit 無損」，但此曲目前僅提供 {track.quality.quality_label()}。"
             )

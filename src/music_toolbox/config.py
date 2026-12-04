@@ -1,4 +1,4 @@
-"""Settings persistence for Music Tool Box."""
+"""Settings persistence for Music Toolbox."""
 
 from __future__ import annotations
 
@@ -10,7 +10,14 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from .models import AppSettings, CloseBehavior, FileConflictPolicy, LyricsStyle
+from .models import (
+    GD_VALID_BRS,
+    AppSettings,
+    CloseBehavior,
+    FileConflictPolicy,
+    LyricsStyle,
+    normalize_gd_source_id,
+)
 from .updater import normalize_github_repo
 
 VALID_THEME_PRESETS = ("default", "oled", "graphite", "midnight_blue", "nord", "warm_light")
@@ -29,6 +36,15 @@ def get_resource_path(rel_path: str) -> Path:
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
         return Path(sys._MEIPASS) / rel_path
     return get_app_root() / rel_path
+
+
+def resolve_app_icon_path() -> Path | None:
+    """Return the primary bundled application icon path (`.ico` preferred, `.png` fallback)."""
+    for rel in ("packaging/icon.ico", "docs/images/icon.png"):
+        candidate = get_resource_path(rel)
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 PROJECT_ROOT = get_app_root()
@@ -110,6 +126,37 @@ def _parse_int_clamped(raw: Any, default: int, *, low: int, high: int) -> int:
 SEARCH_HISTORY_LIMIT = 15
 
 
+def _parse_gd_source_mode(raw: Any) -> str:
+    if isinstance(raw, str):
+        cleaned = raw.strip().lower()
+        if cleaned in ("auto", "joox", "netease", "custom"):
+            return cleaned
+        if normalize_gd_source_id(cleaned):
+            return cleaned
+    return "auto"
+
+
+def _parse_gd_custom_sources(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return ["joox", "netease"]
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        sid = normalize_gd_source_id(str(item)) if isinstance(item, str) else ""
+        if sid and sid not in seen:
+            seen.add(sid)
+            out.append(sid)
+    return out or ["joox", "netease"]
+
+
+def _parse_gd_audio_br(raw: Any) -> int:
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return 999
+    return val if val in GD_VALID_BRS else 999
+
+
 def _parse_search_history(raw: Any) -> list[str]:
     if not isinstance(raw, list):
         return []
@@ -142,9 +189,15 @@ def settings_to_dict(settings: AppSettings, *, app_root: Path | None = None) -> 
         except Exception:
             pass
 
+    gd_audio_br = _parse_gd_audio_br(settings.gd_audio_br)
+    strict_24bit = bool(settings.strict_24bit_only) and gd_audio_br == 999
+
     return {
         "output_dir": out_dir_str,
-        "strict_24bit_only": bool(settings.strict_24bit_only),
+        "strict_24bit_only": strict_24bit,
+        "gd_source_mode": _parse_gd_source_mode(settings.gd_source_mode),
+        "gd_custom_sources": _parse_gd_custom_sources(settings.gd_custom_sources),
+        "gd_audio_br": gd_audio_br,
         "lyrics_style": settings.lyrics_style.value,
         "lrc_ms_digits": 2 if settings.lrc_ms_digits == 2 else 3,
         "gd_min_interval_sec": max(0.2, float(settings.gd_min_interval_sec)),
@@ -224,9 +277,15 @@ def load_settings(path: Path | None = None) -> AppSettings:
     else:
         close_behavior = CloseBehavior.ASK
 
+    gd_audio_br = _parse_gd_audio_br(data.get("gd_audio_br"))
+    strict_24bit = _bool_field("strict_24bit_only", defaults.strict_24bit_only) and gd_audio_br == 999
+
     return AppSettings(
         output_dir=output_dir,
-        strict_24bit_only=_bool_field("strict_24bit_only", defaults.strict_24bit_only),
+        strict_24bit_only=strict_24bit,
+        gd_source_mode=_parse_gd_source_mode(data.get("gd_source_mode")),
+        gd_custom_sources=_parse_gd_custom_sources(data.get("gd_custom_sources")),
+        gd_audio_br=gd_audio_br,
         lyrics_style=_parse_lyrics_style(data.get("lyrics_style")),
         lrc_ms_digits=lrc_ms_digits,
         gd_min_interval_sec=gd_interval_val,

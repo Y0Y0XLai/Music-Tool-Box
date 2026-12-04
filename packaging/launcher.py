@@ -1,4 +1,4 @@
-"""Top-level PyInstaller entrypoint for Music Tool Box."""
+"""Top-level PyInstaller entrypoint for Music Toolbox."""
 
 from __future__ import annotations
 

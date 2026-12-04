@@ -60,9 +60,9 @@ jobs:
         run: |
           $env:QT_QPA_PLATFORM = "offscreen"
           $report = Join-Path $env:RUNNER_TEMP "smoke_report.json"
-          $proc = Start-Process -FilePath ".\dist\MusicToolBox\MusicToolBox.exe" -ArgumentList "--smoke-test", "--smoke-test-report", $report -Wait -PassThru
+          $proc = Start-Process -FilePath ".\dist\MusicToolbox\MusicToolbox.exe" -ArgumentList "--smoke-test", "--smoke-test-report", $report -Wait -PassThru
           if ($proc.ExitCode -ne 0) {
-            throw "MusicToolBox.exe smoke test failed with exit code $($proc.ExitCode)"
+            throw "MusicToolbox.exe smoke test failed with exit code $($proc.ExitCode)"
           }
           if (-not (Test-Path $report)) {
             throw "Smoke test report was not created: $report"
@@ -72,7 +72,7 @@ jobs:
       - name: Upload portable zip artifact
         uses: actions/upload-artifact@v7
         with:
-          name: MusicToolBox-v${{ env.VERSION }}-win64-portable
+          name: MusicToolbox-v${{ env.VERSION }}-win64-portable
           path: |
             dist/*.zip
             dist/*.sha256

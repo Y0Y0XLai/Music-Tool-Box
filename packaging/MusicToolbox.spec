@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec for portable Windows onedir distribution of Music Tool Box."""
+"""PyInstaller spec for portable Windows onedir distribution of Music Toolbox."""
 
 from __future__ import annotations
 
@@ -128,7 +128,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name="MusicToolBox",
+    name="MusicToolbox",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -149,5 +149,5 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name="MusicToolBox",
+    name="MusicToolbox",
 )

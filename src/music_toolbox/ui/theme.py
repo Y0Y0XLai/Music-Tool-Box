@@ -634,9 +634,23 @@ QPushButton#NavBtn {{
     border: 1px solid transparent;
     border-radius: {r_md}px;
     padding: 0px;
-    min-height: 34px;
-    max-height: 34px;
+    min-height: 38px;
+    max-height: 38px;
     text-align: left;
+}}
+QPushButton#NavBtn[collapsed="true"] {{
+    min-height: 60px;
+    max-height: 60px;
+    text-align: center;
+}}
+QLabel#AppBrandTitle {{
+    background-color: transparent;
+    color: {pal.text};
+    font-size: 16px;
+    font-weight: 600;
+}}
+QWidget#BrandOverlay {{
+    background-color: transparent;
 }}
 QPushButton#NavBtn:hover {{
     background-color: {pal.nav_hover};
@@ -647,6 +661,10 @@ QPushButton#NavBtn:checked {{
 QLabel#NavTitle {{
     background-color: transparent;
     color: {pal.text};
+    font-weight: 500;
+}}
+QLabel#NavTitle[collapsed="true"] {{
+    font-size: 12px;
     font-weight: 500;
 }}
 QLabel#NavTitle[active="true"] {{
@@ -669,7 +687,7 @@ QPushButton#FilterPill {{
     color: {pal.muted};
     border: 1px solid transparent;
     border-radius: {r_md}px;
-    padding: 0px 12px;
+    padding: 0px 6px;
     min-height: 26px;
     max-height: 26px;
     font-size: 12px;
@@ -1016,8 +1034,16 @@ QHeaderView::section {{
     font-size: 12px;
     font-weight: 600;
     border: none;
+    border-right: 1px solid {pal.border};
     border-bottom: 1px solid {pal.border};
     padding: 8px 8px;
+}}
+QHeaderView::section:last {{
+    border-right: none;
+}}
+QHeaderView::section:hover {{
+    background-color: {pal.hover};
+    color: {pal.text};
 }}
 
 /* --- Unified Apple Buttons & Segmented Control --- */
@@ -1041,20 +1067,58 @@ QPushButton:disabled {{
     background-color: {disabled_bg};
     border-color: {pal.hairline};
 }}
-QPushButton#BrandMenuBtn {{
-    background-color: transparent;
+QPushButton#BatchActionBtn {{
+    background-color: {pal.card};
     color: {pal.text};
-    border: 1px solid transparent;
+    border: 1px solid {pal.border};
     border-radius: {r_md}px;
-    padding: 0px;
+    padding: 0px 10px;
     min-height: 30px;
     max-height: 30px;
+    font-weight: 500;
 }}
-QPushButton#BrandMenuBtn:hover {{
-    background-color: {pal.nav_hover};
+QPushButton#BatchActionBtn:hover {{
+    background-color: {pal.hover};
 }}
-QPushButton#BrandMenuBtn:pressed, QPushButton#BrandMenuBtn[menuOpen="true"] {{
+QPushButton#BatchActionBtn:pressed {{
     background-color: {pal.nav_selected};
+}}
+QPushButton#BatchActionBtn:disabled {{
+    color: {disabled_fg};
+    background-color: {disabled_bg};
+    border-color: {pal.hairline};
+}}
+QPushButton#BatchActionBtn[ctaRole="primary"] {{
+    background-color: {accent};
+    color: {accent_fg};
+    border: 1px solid transparent;
+    font-weight: 600;
+}}
+QPushButton#BatchActionBtn[ctaRole="primary"]:hover {{
+    background-color: {accent_hover};
+}}
+QPushButton#BatchActionBtn[ctaRole="primary"]:pressed {{
+    background-color: {accent_pressed};
+}}
+QPushButton#BatchActionBtn[ctaRole="primary"]:disabled {{
+    background-color: {accent_disabled};
+    color: {accent_fg};
+    border-color: transparent;
+}}
+QPushButton#BatchActionBtn[ctaRole="soft"] {{
+    background-color: {accent_tint};
+    color: {accent};
+    border: 1px solid {accent};
+    font-weight: 600;
+}}
+QPushButton#BatchActionBtn[ctaRole="soft"]:hover {{
+    background-color: {accent};
+    color: {accent_fg};
+}}
+QPushButton#BatchActionBtn[ctaRole="soft"]:disabled {{
+    color: {disabled_fg};
+    background-color: {disabled_bg};
+    border-color: {pal.hairline};
 }}
 QPushButton#IconToolBtn {{
     background-color: transparent;
@@ -1084,6 +1148,11 @@ QPushButton#IconToolBtn:disabled {{
 }}
 QPushButton#IconToolBtn[iconOnly="true"] {{
     padding: 0px;
+}}
+QPushButton#IconToolBtn[large="true"] {{
+    padding: 0px;
+    min-height: 34px;
+    max-height: 34px;
 }}
 QPushButton#IconToolBtn[compact="true"] {{
     padding: 0px;
@@ -1147,6 +1216,11 @@ QLabel#MutedLabel {{
     color: {pal.muted};
     font-size: 12px;
 }}
+QLabel#SectionHeader {{
+    color: {pal.muted};
+    font-size: 12px;
+    font-weight: 600;
+}}
 QLabel#SpeedLabel {{
     color: {accent};
     font-size: 12px;
@@ -1174,42 +1248,56 @@ QLabel#CoverPreview[hasCover="true"] {{
     border: none;
     background-color: transparent;
 }}
-QPushButton#QualityBadge {{
+QComboBox#QualityBadge {{
     border-radius: {r_md}px;
     padding: 0px 10px;
     min-height: 28px;
     max-height: 28px;
     font-weight: 600;
-    text-align: left;
 }}
-QPushButton#QualityBadge[qualityState="hi_res"],
-QPushButton#QualityBadge[qualityState="hi_res"]:hover,
-QPushButton#QualityBadge[qualityState="hi_res"]:pressed {{
+QComboBox#QualityBadge::drop-down {{
+    width: 0px;
+    border: none;
+}}
+QComboBox#QualityBadge::down-arrow {{
+    image: none;
+    width: 0px;
+    height: 0px;
+}}
+QComboBox#QualityBadge[qualityState="hi_res"],
+QComboBox#QualityBadge[qualityState="hi_res"]:hover,
+QComboBox#QualityBadge[qualityState="hi_res"]:focus,
+QComboBox#QualityBadge[qualityState="hi_res"]:on,
+QComboBox#QualityBadge[qualityState="hi_res"]:pressed {{
     background-color: {hi_res_bg};
     color: {hi_res_fg};
     border: 1px solid {hi_res_bd};
 }}
-QPushButton#QualityBadge[qualityState="hi_res"][hasDropdown="true"]:hover {{
+QComboBox#QualityBadge[qualityState="hi_res"][hasDropdown="true"]:hover {{
     background-color: {hi_res_hover};
 }}
-QPushButton#QualityBadge[qualityState="standard"],
-QPushButton#QualityBadge[qualityState="standard"]:hover,
-QPushButton#QualityBadge[qualityState="standard"]:pressed {{
+QComboBox#QualityBadge[qualityState="standard"],
+QComboBox#QualityBadge[qualityState="standard"]:hover,
+QComboBox#QualityBadge[qualityState="standard"]:focus,
+QComboBox#QualityBadge[qualityState="standard"]:on,
+QComboBox#QualityBadge[qualityState="standard"]:pressed {{
     background-color: {std_bg};
     color: {std_fg};
     border: 1px solid {std_bd};
 }}
-QPushButton#QualityBadge[qualityState="standard"][hasDropdown="true"]:hover {{
+QComboBox#QualityBadge[qualityState="standard"][hasDropdown="true"]:hover {{
     background-color: {std_hover};
 }}
-QPushButton#QualityBadge[qualityState="neutral"],
-QPushButton#QualityBadge[qualityState="neutral"]:hover,
-QPushButton#QualityBadge[qualityState="neutral"]:pressed {{
+QComboBox#QualityBadge[qualityState="neutral"],
+QComboBox#QualityBadge[qualityState="neutral"]:hover,
+QComboBox#QualityBadge[qualityState="neutral"]:focus,
+QComboBox#QualityBadge[qualityState="neutral"]:on,
+QComboBox#QualityBadge[qualityState="neutral"]:pressed {{
     background-color: {neutral_bg};
     color: {neutral_fg};
     border: 1px solid {neutral_bd};
 }}
-QPushButton#QualityBadge[qualityState="neutral"][hasDropdown="true"]:hover {{
+QComboBox#QualityBadge[qualityState="neutral"][hasDropdown="true"]:hover {{
     background-color: {pal.hover};
 }}
 QLabel#LyricBadge {{
@@ -1487,6 +1575,9 @@ QMenu {{
 QMenu::item {{
     padding: 4px 12px;
     border-radius: {r_md}px;
+}}
+QMenu::icon {{
+    padding-left: 10px;
 }}
 QMenu::item:selected {{
     background-color: {accent};

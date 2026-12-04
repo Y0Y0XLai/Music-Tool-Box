@@ -9,14 +9,14 @@ from collections import OrderedDict, deque
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import httpx
 from PIL import Image
 
 from .audio_probe import probe_remote_audio
 from .matcher import score_gd_candidate
-from .models import CoverArt, DownloadCancelledError, GDTrack
+from .models import GD_SOURCE_CATALOG, CoverArt, DownloadCancelledError, GDTrack, normalize_gd_source_id
 
 GD_API_URL = "https://music-api.gdstudio.xyz/api.php"
 DEFAULT_UA = (
@@ -96,9 +96,10 @@ class RateLimiter:
 
 
 class GDClient:
-    """Client for GD Studio's official public music API (joox & netease)."""
+    """Client for GD Studio's official public music API (default joox & netease, plus custom sources)."""
 
     SUPPORTED_SOURCES = ("joox", "netease")
+    KNOWN_SOURCES = tuple(sid for sid, _, _ in GD_SOURCE_CATALOG)
 
     def __init__(
         self,
@@ -233,17 +234,18 @@ class GDClient:
         cancel_event: threading.Event | None = None,
         wait_cb: Callable[[float], None] | None = None,
     ) -> list[GDTrack]:
-        """Search songs on a single GD source (`joox` or `netease`)."""
+        """Search songs on a single GD source (e.g. `joox`, `netease`, `bilibili`, `qobuz`)."""
         clean_kw = unicodedata.normalize("NFC", keyword).strip()
         if not clean_kw:
             return []
-        if source not in self.SUPPORTED_SOURCES:
-            raise ValueError(f"不支援的 GD 公開音源: {source}")
+        clean_source = normalize_gd_source_id(source)
+        if not clean_source:
+            raise ValueError(f"不支援的 GD 音源代碼: {source}")
 
         data = self._request_json(
             {
                 "types": "search",
-                "source": source,
+                "source": clean_source,
                 "name": clean_kw,
                 "count": count,
                 "pages": page,
@@ -278,25 +280,36 @@ class GDClient:
                     album=unicodedata.normalize("NFC", str(item.get("album") or "")),
                     pic_id=str(item.get("pic_id") or ""),
                     lyric_id=str(item.get("lyric_id") or item.get("id") or ""),
-                    source=str(item.get("source") or source),
+                    source=str(item.get("source") or clean_source),
                 )
             )
         return tracks
 
-    def search_both(
+    def search_sources(
         self,
         keyword: str,
+        sources: Sequence[str],
         count: int = 8,
         expected_artist: str | None = None,
         expected_title: str | None = None,
         cancel_event: threading.Event | None = None,
         wait_cb: Callable[[float], None] | None = None,
     ) -> list[GDTrack]:
-        """Search both joox and netease, score candidates accurately, and rank studio matches first."""
+        """Search across an ordered list of GD sources, score candidates, and rank studio matches first."""
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for src in sources:
+            sid = normalize_gd_source_id(src)
+            if sid and sid not in seen:
+                seen.add(sid)
+                ordered.append(sid)
+        if not ordered:
+            ordered = list(self.SUPPORTED_SOURCES)
+
         combined: list[GDTrack] = []
         errors: list[Exception] = []
 
-        for source in self.SUPPORTED_SOURCES:
+        for source in ordered:
             try:
                 combined.extend(
                     self.search(
@@ -326,14 +339,35 @@ class GDClient:
             track.match_score = score
             track.is_variant_penalized = penalized
 
+        priority = {src: idx for idx, src in enumerate(ordered)}
         combined.sort(
             key=lambda t: (
                 -t.match_score,
                 1 if t.is_variant_penalized else 0,
-                0 if t.source == "joox" else 1,
+                priority.get(t.source, len(ordered)),
             )
         )
         return combined
+
+    def search_both(
+        self,
+        keyword: str,
+        count: int = 8,
+        expected_artist: str | None = None,
+        expected_title: str | None = None,
+        cancel_event: threading.Event | None = None,
+        wait_cb: Callable[[float], None] | None = None,
+    ) -> list[GDTrack]:
+        """Search both joox and netease, score candidates accurately, and rank studio matches first."""
+        return self.search_sources(
+            keyword,
+            self.SUPPORTED_SOURCES,
+            count=count,
+            expected_artist=expected_artist,
+            expected_title=expected_title,
+            cancel_event=cancel_event,
+            wait_cb=wait_cb,
+        )
 
     def search_fast_for_local(
         self,
@@ -528,6 +562,8 @@ class GDClient:
             return url.split("?param=", 1)[0]
         if source == "joox" and (url.endswith("/500") or url.endswith("/300")):
             return url.rsplit("/", 1)[0] + "/1000"
+        if source == "qobuz" and url.endswith("_230.jpg"):
+            return url[:-8] + "_600.jpg"
         return None
 
     def _download_valid_cover(self, url: str) -> CoverArt | None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QMessageBox, QTableWidgetItem
 
 from ..formatting import format_bytes, format_speed
@@ -88,6 +89,7 @@ class _QueueMixin:
         self.queue_table.setRowCount(len(self._gd_queue))
         for row, item in enumerate(self._gd_queue):
             self._update_queue_row(row, item)
+        self._queue_col_layout.refit()
         self.queue_table_wrap.set_empty(len(self._gd_queue) == 0)
         self._refresh_gd_queue_bar()
         if self._mode == "queue":
@@ -99,17 +101,22 @@ class _QueueMixin:
             return
         t = item.track
         is_hires = self._is_hires_queue_item(item)
+        prog_state = _queue_item_state(item)
         main_item = QTableWidgetItem(t.name)
         main_item.setData(ROLE_PRIMARY, t.name)
         main_item.setData(ROLE_SUBTITLE, f"{t.artist_str or '未知歌手'} · {t.source_label}")
         main_item.setData(ROLE_ICON_NAME, "disc" if is_hires else "music")
-        main_item.setData(ROLE_ICON_COLOR, "accent" if is_hires else "muted")
+        main_item.setData(
+            ROLE_ICON_COLOR,
+            {"done": "success", "error": "error", "skipped": "warning"}.get(prog_state, "accent"),
+        )
         self.queue_table.setItem(row, 0, main_item)
 
         qual_txt = item.quality_text or (format_bytes(item.total_bytes) if item.total_bytes > 0 else "—")
-        self.queue_table.setItem(row, 1, QTableWidgetItem(qual_txt))
+        qual_item = QTableWidgetItem(qual_txt)
+        qual_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.queue_table.setItem(row, 1, qual_item)
 
-        prog_state = _queue_item_state(item)
         prog_item = QTableWidgetItem(f"{item.progress}%")
         prog_item.setData(ROLE_PROGRESS, item.progress)
         prog_item.setData(ROLE_TASK_STATE, prog_state)
@@ -145,7 +152,9 @@ class _QueueMixin:
         stat_item.setData(ROLE_PRIMARY_COLOR, stat_color)
         stat_item.setData(ROLE_SUBTITLE, stat_sub)
         self.queue_table.setItem(row, 3, stat_item)
-        self.queue_table.setItem(row, 4, QTableWidgetItem(item.created_at))
+        time_item = QTableWidgetItem(item.created_at)
+        time_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.queue_table.setItem(row, 4, time_item)
 
     def _add_selected_to_gd_queue(self, explicit_rows: list[int] | None = None) -> None:
         if not self._guard_queue_idle():
@@ -204,6 +213,18 @@ class _QueueMixin:
         if removed:
             self.toast.show_toast(f"已移除 {removed} 筆已完成任務", level="info")
 
+    def _handle_queue_cancelled(self) -> None:
+        """Reset any in-flight queue item cleanly when user cancels mid-download."""
+        changed = False
+        for item in self._gd_queue:
+            if item.status in ("處理中...", "下載中..."):
+                item.status = "已取消"
+                item.speed_bps = 0.0
+                changed = True
+        if changed:
+            self._persist_queue()
+            self._refresh_queue_table()
+
     def _start_queue_worker(self, status_text: str, *, only_indices: set[int] | None = None) -> None:
         self.audio_player.stop_sync()
         kwargs: dict[str, Any] = {}
@@ -218,6 +239,7 @@ class _QueueMixin:
             use_item_callback=True,
             use_speed_callback=True,
             is_queue_job=True,
+            job_kind="queue",
             **kwargs,
         )
 

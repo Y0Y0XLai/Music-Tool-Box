@@ -11,7 +11,7 @@ from typing import Any, Callable
 from PySide6.QtCore import QAbstractNativeEventFilter, QTimer
 from PySide6.QtWidgets import QApplication
 
-DEFAULT_INSTANCE_KEY = "MusicToolBox.SingleInstance"
+DEFAULT_INSTANCE_KEY = "MusicToolbox.SingleInstance"
 ERROR_ALREADY_EXISTS = 183
 HWND_BROADCAST = 0xFFFF
 ASFW_ANY = 0xFFFFFFFF

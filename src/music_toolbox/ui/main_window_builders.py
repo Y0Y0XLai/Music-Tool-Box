@@ -12,7 +12,6 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
     QPlainTextEdit,
@@ -27,11 +26,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..config import get_resource_path
-from ..models import LyricsStyle
+from ..config import resolve_app_icon_path
+from ..models import GD_QUALITY_OPTIONS, LyricsStyle
 from ..updater import APP_VERSION
-from .icons import load_rounded_icon_pixmap, make_pixmap
+from .icons import load_rounded_icon_pixmap
 from .widgets import (
+    AutoFitTableColumns,
     ClipDrawerFrame,
     FilterPillBar,
     FluxSearchBox,
@@ -45,12 +45,40 @@ from .widgets import (
 )
 
 SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
-NAV_EXPANDED_WIDTH = 192
-NAV_COLLAPSED_WIDTH = 56
+NAV_EXPANDED_WIDTH = 240
+NAV_COLLAPSED_WIDTH = 76
+BRAND_SLOT_WIDTH = NAV_EXPANDED_WIDTH - NAV_COLLAPSED_WIDTH
+TOOLBAR_SEARCH_WIDTH = 200
 
 
 class _WindowBuilderMixin:
     """Widget construction methods shared by MainWindow."""
+
+    def _make_brand_badge(self) -> tuple[QWidget, QLabel, QLabel]:
+        """Build single persistent [24x24 rounded App Icon] + 'Music Toolbox' overlay (zero flicker on sidebar slide)."""
+        wrap = QWidget()
+        wrap.setObjectName("BrandOverlay")
+        wrap.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        row = QHBoxLayout(wrap)
+        row.setContentsMargins(6, 0, 6, 0)
+        row.setSpacing(8)
+
+        logo_lbl = QLabel()
+        logo_lbl.setFixedSize(24, 24)
+        logo_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        logo_path = resolve_app_icon_path()
+        if logo_path is not None:
+            pm = load_rounded_icon_pixmap(logo_path, size=24, radius=6)
+            if not pm.isNull():
+                logo_lbl.setPixmap(pm)
+
+        title_lbl = QLabel("Music Toolbox")
+        title_lbl.setObjectName("AppBrandTitle")
+        title_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+
+        row.addWidget(logo_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(title_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
+        return wrap, logo_lbl, title_lbl
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -59,12 +87,17 @@ class _WindowBuilderMixin:
         shell_vbox.setContentsMargins(0, 0, 0, 0)
         shell_vbox.setSpacing(0)
 
-        shell_vbox.addWidget(self._build_top_toolbar())
-
         body_hbox = QHBoxLayout()
         body_hbox.setContentsMargins(0, 0, 0, 0)
         body_hbox.setSpacing(0)
         body_hbox.addWidget(self._build_nav_sidebar())
+
+        right_col = QWidget()
+        right_col.setObjectName("ToolbarPage")
+        right_vbox = QVBoxLayout(right_col)
+        right_vbox.setContentsMargins(0, 0, 0, 0)
+        right_vbox.setSpacing(0)
+        right_vbox.addWidget(self._build_top_toolbar())
 
         self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.main_splitter.setChildrenCollapsible(False)
@@ -75,20 +108,69 @@ class _WindowBuilderMixin:
         self.main_splitter.setSizes([560, self._saved_inspector_width])
         self.main_splitter.splitterMoved.connect(self._on_splitter_moved)
 
-        body_hbox.addWidget(self.main_splitter, 1)
+        right_vbox.addWidget(self.main_splitter, 1)
+        body_hbox.addWidget(right_col, 1)
 
         shell_vbox.addLayout(body_hbox, 1)
         shell_vbox.addWidget(self._build_status_bar())
 
+        # Single persistent brand overlay pinned at x=NAV_COLLAPSED_WIDTH so it never hides or flickers during sidebar slide
+        self.brand_header_wrap, self.nav_logo_label, self.brand_title_label = self._make_brand_badge()
+        self.brand_header_wrap.setParent(central)
+        self.brand_header_wrap.setGeometry(NAV_COLLAPSED_WIDTH, 0, BRAND_SLOT_WIDTH, 48)
+        self.brand_header_wrap.raise_()
+        self.brand_header_wrap.show()
+
+        self._apply_sidebar_state()
+        self._sync_gd_source_and_quality_controls()
         self._sync_style_combo_to_settings()
         self._sync_offset_controls()
 
     def _build_nav_sidebar(self) -> QFrame:
         self.nav_sidebar = QFrame()
         self.nav_sidebar.setObjectName("NavSidebar")
-        side_vbox = QVBoxLayout(self.nav_sidebar)
-        side_vbox.setContentsMargins(8, 8, 8, 12)
-        side_vbox.setSpacing(4)
+        outer_vbox = QVBoxLayout(self.nav_sidebar)
+        outer_vbox.setContentsMargins(0, 0, 0, 0)
+        outer_vbox.setSpacing(0)
+
+        # Full-height sidebar top header (48px, no bottom divider inside sidebar)
+        side_header = QWidget()
+        side_header.setObjectName("ToolbarPage")
+        side_header.setFixedHeight(48)
+        sh_row = QHBoxLayout(side_header)
+        sh_row.setContentsMargins(0, 0, 0, 0)
+        sh_row.setSpacing(0)
+
+        toggle_slot = QWidget()
+        toggle_slot.setObjectName("ToolbarPage")
+        toggle_slot.setFixedWidth(NAV_COLLAPSED_WIDTH - 1)
+        ts_row = QHBoxLayout(toggle_slot)
+        ts_row.setContentsMargins(0, 0, 0, 0)
+        ts_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.sidebar_toggle_btn = QPushButton()
+        self.sidebar_toggle_btn.setObjectName("IconToolBtn")
+        self.sidebar_toggle_btn.setProperty("iconOnly", "true")
+        self.sidebar_toggle_btn.setProperty("large", "true")
+        self.sidebar_toggle_btn.setFixedSize(36, 36)
+        self.sidebar_toggle_btn.setIconSize(QSize(20, 20))
+        self.sidebar_toggle_btn.setCheckable(True)
+        self.sidebar_toggle_btn.setChecked(self._sidebar_expanded)
+        self.sidebar_toggle_btn.setToolTip("收合 / 展開導覽側欄 (Ctrl+B)")
+        self.sidebar_toggle_btn.setAccessibleName("收合或展開導覽側欄")
+        self.sidebar_toggle_btn.clicked.connect(self.toggle_sidebar)
+        ts_row.addWidget(self.sidebar_toggle_btn)
+
+        sh_row.addWidget(toggle_slot)
+        sh_row.addStretch(1)
+        outer_vbox.addWidget(side_header)
+
+        side_nav_wrap = QWidget()
+        side_nav_wrap.setObjectName("ToolbarPage")
+        self._side_vbox = QVBoxLayout(side_nav_wrap)
+        self._side_vbox.setContentsMargins(8, 4, 8, 12)
+        self._side_vbox.setSpacing(4)
+        side_vbox = self._side_vbox
 
         self.gd_mode_btn = NavSidebarButton("線上搜尋", "search", tooltip="線上搜尋下載 (Ctrl+1)")
         self.gd_mode_btn.setChecked(True)
@@ -110,16 +192,11 @@ class _WindowBuilderMixin:
 
         side_vbox.addStretch(1)
 
-        # Unified theme switching lives in Settings & StatusBar menu;
-        # keep hidden theme_btn only as a headless API shim for automated smoke tests.
-        self.theme_btn = NavSidebarButton("主題", "monitor", checkable=False, tooltip="切換外觀主題", parent=self.nav_sidebar)
-        self.theme_btn.setVisible(False)
-        self.theme_btn.clicked.connect(self._cycle_theme_mode)
-
         self.settings_btn = NavSidebarButton("設定", "settings", checkable=False, tooltip="設定 (Ctrl+,)")
         self.settings_btn.clicked.connect(self._open_settings)
 
         side_vbox.addWidget(self.settings_btn)
+        outer_vbox.addWidget(side_nav_wrap, 1)
 
         self._nav_buttons = (
             self.gd_mode_btn,
@@ -128,7 +205,6 @@ class _WindowBuilderMixin:
             self.queue_mode_btn,
             self.settings_btn,
         )
-        self._apply_sidebar_state()
         return self.nav_sidebar
 
     def _build_top_toolbar(self) -> QFrame:
@@ -136,67 +212,35 @@ class _WindowBuilderMixin:
         self.top_toolbar.setObjectName("TopToolbar")
         self.top_toolbar.setFixedHeight(48)
         tb_row = QHBoxLayout(self.top_toolbar)
-        tb_row.setContentsMargins(8, 8, 12, 8)
-        tb_row.setSpacing(6)
+        tb_row.setContentsMargins(0, 0, 12, 0)
+        tb_row.setSpacing(0)
 
-        self.app_menu_btn = QPushButton()
-        self.app_menu_btn.setObjectName("BrandMenuBtn")
-        self.app_menu_btn.setFixedSize(48, 32)
-        self.app_menu_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.app_menu_btn.setAccessibleName("應用程式選單")
-        self.app_menu_btn.setToolTip("Music Tool Box — 應用程式選單")
-        self.app_menu_btn.clicked.connect(self._show_app_menu)
-        brand_row = QHBoxLayout(self.app_menu_btn)
-        brand_row.setContentsMargins(8, 0, 6, 0)
-        brand_row.setSpacing(4)
+        # Reserves exact space behind the persistent brand_header_wrap when sidebar is collapsed
+        # so the fixed search box never shifts horizontally during expand/collapse.
+        self.toolbar_brand_slot = QWidget()
+        self.toolbar_brand_slot.setObjectName("ToolbarPage")
+        self.toolbar_brand_slot.setFixedWidth(0)
+        tb_row.addWidget(self.toolbar_brand_slot)
 
-        self.nav_logo_label = QLabel()
-        self.nav_logo_label.setObjectName("NavLogoLabel")
-        self.nav_logo_label.setFixedSize(20, 20)
-        self.nav_logo_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        logo_path = get_resource_path("packaging/icon.ico")
-        if not logo_path.is_file():
-            logo_path = get_resource_path("docs/images/icon.png")
-        if logo_path.is_file():
-            pm = load_rounded_icon_pixmap(logo_path, size=20, radius=5)
-            if not pm.isNull():
-                self.nav_logo_label.setPixmap(pm)
-
-        self.nav_menu_chevron = QLabel()
-        self.nav_menu_chevron.setFixedSize(10, 10)
-        self.nav_menu_chevron.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.nav_menu_chevron.setPixmap(make_pixmap("chevron_down", self._palette.muted, size=10))
-
-        brand_row.addWidget(self.nav_logo_label)
-        brand_row.addWidget(self.nav_menu_chevron)
-
-        self.sidebar_toggle_btn = QPushButton()
-        self.sidebar_toggle_btn.setObjectName("IconToolBtn")
-        self.sidebar_toggle_btn.setProperty("iconOnly", "true")
-        self.sidebar_toggle_btn.setFixedSize(32, 32)
-        self.sidebar_toggle_btn.setCheckable(True)
-        self.sidebar_toggle_btn.setChecked(self._sidebar_expanded)
-        self.sidebar_toggle_btn.setToolTip("收合 / 展開導覽側欄 (Ctrl+B)")
-        self.sidebar_toggle_btn.setAccessibleName("收合或展開導覽側欄")
-        self.sidebar_toggle_btn.clicked.connect(self.toggle_sidebar)
-
-        tb_row.addWidget(self.app_menu_btn)
-        tb_row.addWidget(self.sidebar_toggle_btn)
-        tb_row.addWidget(self._make_toolbar_sep())
+        tb_content = QWidget()
+        tb_content.setObjectName("ToolbarPage")
+        content_row = QHBoxLayout(tb_content)
+        content_row.setContentsMargins(12, 8, 0, 8)
+        content_row.setSpacing(6)
 
         self.mode_stack = QStackedWidget()
         self.mode_stack.setObjectName("ToolbarStack")
         self.mode_stack.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
 
-        # Page 0: GD search — ONE unified search bar
+        # Page 0: GD search — fixed-position search bar + source switcher + primary Search CTA
         gd_page = self._make_toolbar_page()
         gd_row = gd_page.layout()
         assert isinstance(gd_row, QHBoxLayout)
         self.gd_search_box = FluxSearchBox(
             "搜尋歌曲",
             accessible_name="搜尋歌曲關鍵字",
-            min_width=280,
-            max_width=460,
+            min_width=TOOLBAR_SEARCH_WIDTH,
+            max_width=TOOLBAR_SEARCH_WIDTH,
         )
         self.search_input = self.gd_search_box.edit
         self.search_input.returnPressed.connect(self.trigger_search)
@@ -207,6 +251,15 @@ class _WindowBuilderMixin:
         self.source_combo.addItem("雙源擇優", "auto")
         self.source_combo.addItem("僅 JOOX", "joox")
         self.source_combo.addItem("僅網易雲", "netease")
+        self.source_combo.addItem("自訂...", "custom")
+        self.source_combo.activated.connect(self._on_gd_source_combo_activated)
+
+        self.gd_quality_combo = SafeComboBox()
+        self.gd_quality_combo.setAccessibleName("選擇 GD 音質")
+        self.gd_quality_combo.setToolTip("GD 音訊請求目標音質（亦可在設定調整）")
+        for br_val, _full_lbl, short_lbl in GD_QUALITY_OPTIONS:
+            self.gd_quality_combo.addItem(short_lbl, br_val)
+        self.gd_quality_combo.currentIndexChanged.connect(self._on_gd_quality_combo_changed)
 
         self.search_btn = QPushButton("搜尋")
         self.search_btn.setObjectName("PrimaryButton")
@@ -214,50 +267,64 @@ class _WindowBuilderMixin:
 
         gd_row.addWidget(self.gd_search_box)
         gd_row.addWidget(self.source_combo)
+        gd_row.addWidget(self.gd_quality_combo)
         gd_row.addWidget(self.search_btn)
         gd_row.addStretch(1)
         self.mode_stack.addWidget(gd_page)
 
-        # Page 1: Local audio repair — file picker + inline GD rematch search
+        # Page 1: Local audio repair — fixed-position rematch search + file picker + active file badge
         local_page = self._make_toolbar_page()
         local_row = local_page.layout()
         assert isinstance(local_row, QHBoxLayout)
-        self.pick_local_btn = QPushButton("選擇音檔")
-        self.pick_local_btn.setObjectName("PrimaryButton")
-        self.pick_local_btn.clicked.connect(self._pick_local_file)
-
-        self.local_file_label = QLabel("")
-        self.local_file_label.setObjectName("LocalFileBadge")
-        self.local_file_label.setMaximumWidth(380)
-        self.local_file_label.setVisible(False)
-
         self.local_search_box = FluxSearchBox(
-            "搜尋歌曲",
-            accessible_name="搜尋歌曲關鍵字",
-            min_width=240,
-            max_width=360,
+            "搜尋匹配歌曲",
+            accessible_name="搜尋匹配歌曲關鍵字",
+            min_width=TOOLBAR_SEARCH_WIDTH,
+            max_width=TOOLBAR_SEARCH_WIDTH,
         )
         self.local_search_input = self.local_search_box.edit
         self.local_search_btn = self.local_search_box.icon_btn
         self.local_search_input.returnPressed.connect(self.trigger_search)
         self.local_search_btn.clicked.connect(self.trigger_search)
 
+        self.pick_local_btn = QPushButton("選擇音檔")
+        self.pick_local_btn.setObjectName("PrimaryButton")
+        self.pick_local_btn.clicked.connect(self._pick_local_file)
+
+        self.local_file_label = QLabel("")
+        self.local_file_label.setObjectName("LocalFileBadge")
+        self.local_file_label.setMaximumWidth(360)
+        self.local_file_label.setVisible(False)
+
+        local_row.addWidget(self.local_search_box)
+        local_row.addWidget(self._make_toolbar_sep())
         local_row.addWidget(self.pick_local_btn)
         local_row.addWidget(self.local_file_label)
         local_row.addStretch(1)
-        local_row.addWidget(self.local_search_box)
         self.mode_stack.addWidget(local_page)
 
-        # Page 2: Batch folder — folder actions + table filter
+        # Page 2: Batch folder — fixed-position table filter + folder picker + grouped batch actions
         batch_page = self._make_toolbar_page()
         batch_row = batch_page.layout()
         assert isinstance(batch_row, QHBoxLayout)
+        batch_row.setSpacing(6)
+        self.batch_search_box = FluxSearchBox(
+            "篩選音檔",
+            accessible_name="篩選批次清單",
+            min_width=TOOLBAR_SEARCH_WIDTH,
+            max_width=TOOLBAR_SEARCH_WIDTH,
+        )
+        self.batch_filter_input = self.batch_search_box.edit
+        self.batch_filter_input.textChanged.connect(lambda _txt: self.apply_sidebar_filter(self._batch_filter))
+
         self.pick_folder_btn = QPushButton("選擇資料夾")
-        self.pick_folder_btn.setObjectName("PrimaryButton")
+        self.pick_folder_btn.setObjectName("BatchActionBtn")
+        self.pick_folder_btn.setProperty("ctaRole", "primary")
         self.pick_folder_btn.clicked.connect(self._pick_batch_folder)
 
         self.batch_match_btn = QPushButton("自動匹配")
-        self.batch_match_btn.setObjectName("IconToolBtn")
+        self.batch_match_btn.setObjectName("BatchActionBtn")
+        self.batch_match_btn.setProperty("ctaRole", "soft")
         self.batch_match_btn.setEnabled(False)
         self.batch_match_btn.clicked.connect(self._trigger_batch_match)
 
@@ -273,30 +340,30 @@ class _WindowBuilderMixin:
         self.batch_recursive_cb = QCheckBox("含子資料夾")
         self.batch_recursive_cb.toggled.connect(self._rescan_batch_folder)
 
-        self.batch_search_box = FluxSearchBox(
-            "篩選音檔",
-            accessible_name="篩選批次清單",
-            min_width=180,
-            max_width=240,
-        )
-        self.batch_filter_input = self.batch_search_box.edit
-        self.batch_filter_input.textChanged.connect(lambda _txt: self.apply_sidebar_filter(self._batch_filter))
-
-        batch_row.addWidget(self.pick_folder_btn)
+        batch_row.addWidget(self.batch_search_box)
         batch_row.addWidget(self._make_toolbar_sep())
+        batch_row.addWidget(self.pick_folder_btn)
         batch_row.addWidget(self.batch_match_btn)
         batch_row.addWidget(self.batch_retry_failed_btn)
         batch_row.addWidget(self.batch_select_all_btn)
         batch_row.addWidget(self._make_toolbar_sep())
         batch_row.addWidget(self.batch_recursive_cb)
         batch_row.addStretch(1)
-        batch_row.addWidget(self.batch_search_box)
         self.mode_stack.addWidget(batch_page)
 
-        # Page 3: Queue manager — batch actions + task search
+        # Page 3: Queue manager — fixed-position task filter + primary add + queue controls
         queue_page = self._make_toolbar_page()
         queue_row = queue_page.layout()
         assert isinstance(queue_row, QHBoxLayout)
+        self.queue_search_box = FluxSearchBox(
+            "篩選任務",
+            accessible_name="篩選下載任務",
+            min_width=TOOLBAR_SEARCH_WIDTH,
+            max_width=TOOLBAR_SEARCH_WIDTH,
+        )
+        self.queue_filter_input = self.queue_search_box.edit
+        self.queue_filter_input.textChanged.connect(lambda _txt: self.apply_sidebar_filter(self._queue_filter))
+
         self.queue_new_btn = QPushButton("新增下載")
         self.queue_new_btn.setObjectName("PrimaryButton")
         self.queue_new_btn.clicked.connect(self._jump_to_new_search)
@@ -317,29 +384,21 @@ class _WindowBuilderMixin:
         self.queue_clear_all_btn.setObjectName("IconToolBtn")
         self.queue_clear_all_btn.clicked.connect(self._confirm_clear_gd_queue)
 
-        self.queue_search_box = FluxSearchBox(
-            "篩選任務",
-            accessible_name="篩選下載任務",
-            min_width=200,
-            max_width=280,
-        )
-        self.queue_filter_input = self.queue_search_box.edit
-        self.queue_filter_input.textChanged.connect(lambda _txt: self.apply_sidebar_filter(self._queue_filter))
-
-        queue_row.addWidget(self.queue_new_btn)
+        queue_row.addWidget(self.queue_search_box)
         queue_row.addWidget(self._make_toolbar_sep())
+        queue_row.addWidget(self.queue_new_btn)
         queue_row.addWidget(self.queue_view_start_btn)
         queue_row.addWidget(self.queue_retry_failed_btn)
         queue_row.addWidget(self.queue_clear_done_btn)
         queue_row.addWidget(self.queue_clear_all_btn)
         queue_row.addStretch(1)
-        queue_row.addWidget(self.queue_search_box)
         self.mode_stack.addWidget(queue_page)
 
         self.cmd_palette_btn = QPushButton()
         self.cmd_palette_btn.setObjectName("IconToolBtn")
         self.cmd_palette_btn.setProperty("iconOnly", "true")
         self.cmd_palette_btn.setFixedSize(32, 32)
+        self.cmd_palette_btn.setIconSize(QSize(18, 18))
         self.cmd_palette_btn.setToolTip("指令面板 (Ctrl+K)")
         self.cmd_palette_btn.setAccessibleName("開啟指令面板")
         self.cmd_palette_btn.clicked.connect(self.open_command_palette)
@@ -348,15 +407,17 @@ class _WindowBuilderMixin:
         self.view_toggle_btn.setObjectName("IconToolBtn")
         self.view_toggle_btn.setProperty("iconOnly", "true")
         self.view_toggle_btn.setFixedSize(32, 32)
+        self.view_toggle_btn.setIconSize(QSize(18, 18))
         self.view_toggle_btn.setCheckable(True)
         self.view_toggle_btn.setChecked(True)
         self.view_toggle_btn.setToolTip("收合 / 展開右側詳情欄")
         self.view_toggle_btn.setAccessibleName("收合或展開右側詳情欄")
         self.view_toggle_btn.clicked.connect(self._on_view_button_clicked)
 
-        tb_row.addWidget(self.mode_stack, 1)
-        tb_row.addWidget(self.cmd_palette_btn)
-        tb_row.addWidget(self.view_toggle_btn)
+        content_row.addWidget(self.mode_stack, 1)
+        content_row.addWidget(self.cmd_palette_btn)
+        content_row.addWidget(self.view_toggle_btn)
+        tb_row.addWidget(tb_content, 1)
         return self.top_toolbar
 
     def _build_workspace_panes(self) -> QStackedWidget:
@@ -371,10 +432,16 @@ class _WindowBuilderMixin:
             multi_select=True,
         )
         self.candidate_table.setItemDelegateForColumn(0, self._two_line_delegate)
-        c_header = self.candidate_table.horizontalHeader()
-        c_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        c_header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        c_header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self._cand_col_layout = AutoFitTableColumns(
+            self.candidate_table,
+            stretch_col=0,
+            fit_cols={
+                1: ("來源", "JOOX", "網易雲"),
+                2: ("版本", "錄音室原版", "Live / 改編"),
+            },
+            min_stretch_w=176,
+            extra_pad=28,
+        )
         self.candidate_table.itemSelectionChanged.connect(self._on_candidate_selected)
         self.candidate_table.customContextMenuRequested.connect(self._on_candidate_context_menu)
 
@@ -396,11 +463,17 @@ class _WindowBuilderMixin:
             accessible_name="資料夾批次處理列表",
         )
         self.batch_table.setItemDelegateForColumn(1, self._two_line_delegate)
-        b_header = self.batch_table.horizontalHeader()
-        b_header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        b_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        b_header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        b_header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self._batch_col_layout = AutoFitTableColumns(
+            self.batch_table,
+            stretch_col=1,
+            fixed_cols={0: 52},
+            fit_cols={
+                2: ("歌詞", "逐字", "逐行"),
+                3: ("狀態", "待處理", "已備妥", "已完成", "已跳過"),
+            },
+            min_stretch_w=120,
+            max_fit_widths={3: 90},
+        )
         self.batch_table.cellChanged.connect(self._on_batch_cell_changed)
         self.batch_table.itemSelectionChanged.connect(self._on_batch_row_selected)
         self.batch_table.customContextMenuRequested.connect(self._on_batch_context_menu)
@@ -447,13 +520,22 @@ class _WindowBuilderMixin:
         self.queue_table.setItemDelegateForColumn(0, self._two_line_delegate)
         self.queue_table.setItemDelegateForColumn(2, self._progress_delegate)
         self.queue_table.setItemDelegateForColumn(3, self._two_line_delegate)
-        q_header = self.queue_table.horizontalHeader()
-        q_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        q_header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        q_header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        self.queue_table.setColumnWidth(2, 180)
-        q_header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        q_header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        self._queue_col_layout = AutoFitTableColumns(
+            self.queue_table,
+            stretch_col=0,
+            fixed_cols={2: 180},
+            fit_cols={
+                1: ("音質 / 大小", "24-bit / 48 kHz"),
+                3: ("狀態", "等待中", "已完成", "已跳過", "失敗"),
+                4: ("建立時間", "12-04 01:23"),
+            },
+            min_stretch_w=220,
+        )
+        self._table_col_layouts = (
+            self._cand_col_layout,
+            self._batch_col_layout,
+            self._queue_col_layout,
+        )
         self.queue_table.customContextMenuRequested.connect(self._on_queue_context_menu)
         self.queue_table.cellDoubleClicked.connect(self._on_queue_row_double_clicked)
 
@@ -895,6 +977,9 @@ class _WindowBuilderMixin:
         tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         tbl.setAlternatingRowColors(False)
         tbl.setShowGrid(False)
+        tbl.setWordWrap(False)
+        tbl.setTextElideMode(Qt.TextElideMode.ElideRight)
+        tbl.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         tbl.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         tbl.verticalHeader().setVisible(False)
         tbl.verticalHeader().setDefaultSectionSize(50)

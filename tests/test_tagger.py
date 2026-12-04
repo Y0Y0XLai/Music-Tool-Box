@@ -295,3 +295,154 @@ def test_preserve_original_cover_embeds_oversized_png_verbatim_and_persists_sett
     save_settings(saved, path=cfg_path)
     loaded = load_settings(path=cfg_path)
     assert loaded.preserve_original_cover is True
+
+
+def test_mp3_and_wav_id3v23_apic_and_cross_format_cover_compatibility(tmp_path: Path) -> None:
+    from mutagen.mp3 import MP3
+
+    # 1. Progressive JPEG and CMYK JPEG normalize to baseline RGB JPEG when preserve_original=False
+    prog_buf = BytesIO()
+    Image.new("RGB", (600, 600), color=(210, 60, 120)).save(prog_buf, format="JPEG", progressive=True)
+    out_prog, mime_p, _, _ = prepare_cover_bytes(prog_buf.getvalue(), "image/jpeg", preserve_original=False)
+    assert mime_p == "image/jpeg"
+    with Image.open(BytesIO(out_prog)) as im_p:
+        assert im_p.mode == "RGB"
+        assert not im_p.info.get("progressive")
+
+    cmyk_buf = BytesIO()
+    Image.new("CMYK", (600, 600), color=(0, 180, 200, 0)).save(cmyk_buf, format="JPEG")
+    out_cmyk, mime_c, _, _ = prepare_cover_bytes(cmyk_buf.getvalue(), "image/jpeg", preserve_original=False)
+    assert mime_c == "image/jpeg"
+    with Image.open(BytesIO(out_cmyk)) as im_c:
+        assert im_c.mode == "RGB"
+
+    # 2. WEBP with preserve_original=True transcodes losslessly to PNG so Windows/Apple/MP4 containers can read it
+    webp_buf = BytesIO()
+    Image.new("RGB", (512, 512), color=(40, 190, 90)).save(webp_buf, format="WEBP")
+    out_webp, mime_w, w_w, h_w = prepare_cover_bytes(webp_buf.getvalue(), "image/webp", preserve_original=True)
+    assert (mime_w, w_w, h_w) == ("image/png", 512, 512)
+    assert out_webp[:8] == b"\x89PNG\r\n\x1a\n"
+
+    # 3. MP3 and WAV write ID3v2.3 (not ID3v2.4) with APIC(encoding=0, desc="") and UTF-16 text frames
+    noise = Image.frombytes("RGBA", (1200, 1200), os.urandom(1200 * 1200 * 4))
+    png_buf = BytesIO()
+    noise.save(png_buf, format="PNG")
+    compressed_cover = CoverArt(data=png_buf.getvalue(), mime="image/png", width=1200, height=1200)
+
+    mp3_src = tmp_path / "src.mp3"
+    mp3_out = tmp_path / "out.mp3"
+    _write_minimal_mp3(mp3_src)
+    embed_all_metadata(
+        mp3_src,
+        mp3_out,
+        title="群青",
+        artist="YOASOBI",
+        album="群青",
+        lyrics="[00:01.000]嗚呼\n",
+        cover=compressed_cover,
+        track_number="1/10",
+        year="2020",
+        album_artist="YOASOBI",
+    )
+    raw_mp3 = mp3_out.read_bytes()
+    assert raw_mp3[:5] == b"ID3\x03\x00"
+    assert raw_mp3[-128:-125] != b"TAG"  # No legacy ID3v1 tail
+
+    mp3_tags = MP3(mp3_out).tags
+    assert mp3_tags is not None
+    apics = mp3_tags.getall("APIC")
+    assert len(apics) == 1
+    assert apics[0].encoding == 0
+    assert apics[0].desc == ""
+    assert apics[0].mime == "image/jpeg"
+    assert mp3_tags["TIT2"].encoding == 1
+    summary_mp3 = verify_embedded_file(mp3_out)
+    assert summary_mp3["title"] == "群青"
+    assert summary_mp3["year"] == "2020"
+    assert summary_mp3["has_cover"] is True
+
+    wav_src = tmp_path / "src.wav"
+    wav_out = tmp_path / "out.wav"
+    _write_minimal_wav(wav_src)
+    embed_all_metadata(
+        wav_src,
+        wav_out,
+        title="群青",
+        artist="YOASOBI",
+        album="群青",
+        lyrics="[00:01.000]嗚呼\n",
+        cover=compressed_cover,
+        year="2020",
+    )
+    assert b"ID3\x03\x00" in wav_out.read_bytes()
+    summary_wav = verify_embedded_file(wav_out)
+    assert summary_wav["title"] == "群青"
+    assert summary_wav["year"] == "2020"
+    assert summary_wav["has_cover"] is True
+
+    # 4. On Windows, verify native Shell IShellItemImageFactory extracts embedded cover thumbnails from MP3/FLAC/M4A
+    if sys.platform == "win32":
+        import uuid
+        from ctypes import wintypes
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", ctypes.c_ulong),
+                ("Data2", ctypes.c_ushort),
+                ("Data3", ctypes.c_ushort),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        class _SIZE(ctypes.Structure):
+            _fields_ = [("cx", ctypes.c_long), ("cy", ctypes.c_long)]
+
+        iid = _GUID()
+        ctypes.memmove(ctypes.byref(iid), uuid.UUID("{bcc18b79-ba16-442f-80c4-8a59c30c463b}").bytes_le, 16)
+        ctypes.windll.ole32.CoInitializeEx(None, 2)
+        shell32 = ctypes.windll.shell32
+        gdi32 = ctypes.windll.gdi32
+
+        flac_src = tmp_path / "src.flac"
+        flac_out = tmp_path / "out_webp.flac"
+        _write_minimal_flac(flac_src)
+        webp_cover = CoverArt(data=webp_buf.getvalue(), mime="image/webp", width=512, height=512)
+        embed_all_metadata(
+            flac_src,
+            flac_out,
+            title="群青",
+            artist="YOASOBI",
+            album="群青",
+            lyrics="",
+            cover=webp_cover,
+            preserve_original_cover=True,
+        )
+
+        m4a_src = tmp_path / "src.m4a"
+        m4a_out = tmp_path / "out.m4a"
+        _write_minimal_m4a(m4a_src)
+        embed_all_metadata(
+            m4a_src,
+            m4a_out,
+            title="群青",
+            artist="YOASOBI",
+            album="群青",
+            lyrics="",
+            cover=compressed_cover,
+            track_number="2/10",
+        )
+
+        for target_path in (mp3_out, flac_out, m4a_out):
+            ptr = ctypes.c_void_p()
+            hr = shell32.SHCreateItemFromParsingName(str(target_path), None, ctypes.byref(iid), ctypes.byref(ptr))
+            assert hr == 0, f"SHCreateItemFromParsingName failed for {target_path.name}: 0x{hr & 0xFFFFFFFF:08X}"
+            vt = ctypes.cast(ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+            get_image = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, _SIZE, ctypes.c_int, ctypes.POINTER(wintypes.HBITMAP)
+            )(vt[3])
+            hbmp = wintypes.HBITMAP()
+            hr_img = get_image(ptr, _SIZE(256, 256), 0x08, ctypes.byref(hbmp))
+            has_bmp = bool(hbmp.value)
+            if hbmp.value:
+                gdi32.DeleteObject(hbmp)
+            ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vt[2])(ptr)
+            assert hr_img == 0 and has_bmp, f"Windows Shell thumbnail failed for {target_path.name}: 0x{hr_img & 0xFFFFFFFF:08X}"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 import re
 from typing import Any, Callable
 
@@ -13,16 +14,18 @@ from PySide6.QtGui import (
     QFontMetrics,
     QIcon,
     QKeyEvent,
+    QLinearGradient,
+    QMouseEvent,
     QPainter,
     QPaintEvent,
     QPen,
-    QPixmap,
     QResizeEvent,
     QValidator,
     QWheelEvent,
 )
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QBoxLayout,
     QButtonGroup,
     QColorDialog,
     QComboBox,
@@ -30,6 +33,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFrame,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -40,14 +44,25 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QStyle,
     QStyledItemDelegate,
-    QStyleOptionButton,
+    QStyleOptionComboBox,
     QStyleOptionViewItem,
+    QTableWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from .icons import make_icon, make_pixmap
-from .theme import ACCENT_COLOR_OPTIONS
+from .icons import make_color_dot_icon, make_icon, make_pixmap
+from .theme import ACCENT_COLOR_OPTIONS, ThemePalette
+from .win_chrome import apply_windows_titlebar_theme
+
+
+def set_widget_prop(widget: QWidget, prop: str, val: Any) -> None:
+    """Update a dynamic Qt style property and repolish only when its value actually changes."""
+    if widget.property(prop) == val:
+        return
+    widget.setProperty(prop, val)
+    widget.style().unpolish(widget)
+    widget.style().polish(widget)
 
 ROLE_PRIMARY = int(Qt.ItemDataRole.UserRole) + 10
 ROLE_SUBTITLE = int(Qt.ItemDataRole.UserRole) + 11
@@ -61,7 +76,7 @@ ROLE_TASK_STATE = int(Qt.ItemDataRole.UserRole) + 21
 
 
 class NavSidebarButton(QPushButton):
-    """Collapsible left-rail navigation button: [icon] [title] <stretch> [badge]."""
+    """YouTube-style collapsible left-rail navigation button (horizontal when expanded, icon-over-label when collapsed)."""
 
     def __init__(
         self,
@@ -75,8 +90,9 @@ class NavSidebarButton(QPushButton):
     ) -> None:
         super().__init__(parent)
         self.setObjectName("NavBtn")
+        self.setProperty("collapsed", "false")
         self.setCheckable(checkable)
-        self.setFixedHeight(36)
+        self.setFixedHeight(40)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName(title)
         if tooltip:
@@ -86,17 +102,18 @@ class NavSidebarButton(QPushButton):
         self._badge_count = 0
         self._icon_name = icon_name
 
-        self._row = QHBoxLayout(self)
-        self._row.setContentsMargins(12, 0, 12, 0)
-        self._row.setSpacing(8)
+        self._row = QBoxLayout(QBoxLayout.Direction.LeftToRight, self)
+        self._row.setContentsMargins(17, 0, 12, 0)
+        self._row.setSpacing(14)
 
         self.icon_label = QLabel()
-        self.icon_label.setFixedSize(20, 20)
+        self.icon_label.setFixedSize(24, 24)
         self.icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.icon_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
         self.title_label = QLabel(title)
         self.title_label.setObjectName("NavTitle")
+        self.title_label.setProperty("collapsed", "false")
         self.title_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
         self.badge_label = QLabel("")
@@ -105,20 +122,18 @@ class NavSidebarButton(QPushButton):
         self.badge_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.badge_label.hide()
 
-        self._row.addWidget(self.icon_label)
+        self._row.addWidget(self.icon_label, 0, Qt.AlignmentFlag.AlignVCenter)
         self._row.addWidget(self.title_label, 1)
-        self._row.addWidget(self.badge_label)
+        self._row.addWidget(self.badge_label, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.toggled.connect(self.set_active)
         self.set_active(False)
         self.set_icon(icon_name, icon_color)
 
     def set_active(self, active: bool) -> None:
-        self.title_label.setProperty("active", "true" if active else "false")
-        self.title_label.style().unpolish(self.title_label)
-        self.title_label.style().polish(self.title_label)
+        set_widget_prop(self.title_label, "active", "true" if active else "false")
 
-    def set_icon(self, icon_name: str, color_hex: str, size: int = 16) -> None:
+    def set_icon(self, icon_name: str, color_hex: str, size: int = 20) -> None:
         self._icon_name = icon_name
         self.icon_label.setPixmap(make_pixmap(icon_name, color_hex, size=size))
 
@@ -133,14 +148,29 @@ class NavSidebarButton(QPushButton):
 
     def set_collapsed(self, collapsed: bool) -> None:
         self._collapsed = bool(collapsed)
-        self.title_label.setVisible(not self._collapsed)
+        prop_val = "true" if self._collapsed else "false"
+        set_widget_prop(self, "collapsed", prop_val)
+        set_widget_prop(self.title_label, "collapsed", prop_val)
+        self.title_label.setVisible(True)
         self.badge_label.setVisible((not self._collapsed) and self._badge_count > 0)
         if self._collapsed:
-            self._row.setContentsMargins(0, 0, 0, 0)
+            self.setFixedHeight(62)
+            self._row.setDirection(QBoxLayout.Direction.TopToBottom)
+            self._row.setContentsMargins(2, 8, 2, 8)
+            self._row.setSpacing(4)
             self._row.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._row.setAlignment(self.icon_label, Qt.AlignmentFlag.AlignHCenter)
+            self._row.setStretchFactor(self.title_label, 0)
+            self.title_label.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
         else:
-            self._row.setContentsMargins(12, 0, 12, 0)
+            self.setFixedHeight(40)
+            self._row.setDirection(QBoxLayout.Direction.LeftToRight)
+            self._row.setContentsMargins(17, 0, 12, 0)
+            self._row.setSpacing(14)
             self._row.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            self._row.setAlignment(self.icon_label, Qt.AlignmentFlag.AlignVCenter)
+            self._row.setStretchFactor(self.title_label, 1)
+            self.title_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 
 
 class FilterPillBar(QFrame):
@@ -152,12 +182,12 @@ class FilterPillBar(QFrame):
         self.setFixedHeight(40)
 
         self._outer = QHBoxLayout(self)
-        self._outer.setContentsMargins(12, 4, 12, 4)
-        self._outer.setSpacing(8)
+        self._outer.setContentsMargins(8, 4, 8, 4)
+        self._outer.setSpacing(6)
 
         self._pills_layout = QHBoxLayout()
         self._pills_layout.setContentsMargins(0, 0, 0, 0)
-        self._pills_layout.setSpacing(4)
+        self._pills_layout.setSpacing(2)
         self._outer.addLayout(self._pills_layout)
         self._outer.addStretch(1)
 
@@ -220,14 +250,135 @@ class FilterPillBar(QFrame):
             self._on_select(key)
 
 
+class SearchSkeletonWidget(QWidget):
+    """Animated shimmering skeleton placeholder mimicking the two-line candidate table while searching."""
+
+    _TITLE_RATIOS = (0.56, 0.42, 0.64, 0.48, 0.60, 0.38, 0.54, 0.46, 0.58, 0.44)
+    _SUB_RATIOS = (0.38, 0.30, 0.44, 0.34, 0.40, 0.28, 0.36, 0.32, 0.42, 0.30)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("SearchSkeletonPane")
+        self._bg = QColor("#FFFFFF")
+        self._base = QColor("#EAEAEF")
+        self._highlight = QColor("#F7F7FA")
+        self._hairline = QColor("#E8E8EE")
+        self._row_height = 50
+        self._phase = -0.35
+        self._timer = QTimer(self)
+        self._timer.setInterval(30)
+        self._timer.timeout.connect(self._tick)
+
+    def set_theme_colors(
+        self,
+        *,
+        bg_hex: str,
+        base_hex: str,
+        highlight_hex: str,
+        hairline_hex: str,
+    ) -> None:
+        self._bg = QColor(bg_hex)
+        self._base = QColor(base_hex)
+        self._highlight = QColor(highlight_hex)
+        self._hairline = QColor(hairline_hex)
+        self.update()
+
+    def set_row_height(self, row_h: int) -> None:
+        self._row_height = max(44, int(row_h))
+        self.update()
+
+    @staticmethod
+    def _can_animate() -> bool:
+        return os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
+
+    def _tick(self) -> None:
+        self._phase += 0.032
+        if self._phase > 1.35:
+            self._phase = -0.35
+        self.update()
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        if self._can_animate() and not self._timer.isActive():
+            self._phase = -0.35
+            self._timer.start()
+
+    def hideEvent(self, event: Any) -> None:
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        _ = event
+        w = float(self.width())
+        h = float(self.height())
+        if w <= 0 or h <= 0:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.fillRect(self.rect(), self._bg)
+
+        band = max(140.0, w * 0.36)
+        center = self._phase * w
+        grad = QLinearGradient(center - band, 0.0, center + band, 0.0)
+        grad.setColorAt(0.0, self._base)
+        grad.setColorAt(0.5, self._highlight)
+        grad.setColorAt(1.0, self._base)
+
+        header_h = 33.0
+        p.setPen(QPen(self._hairline, 1.0))
+        p.drawLine(0, int(header_h), int(w), int(header_h))
+
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(grad)
+        p.drawRoundedRect(QRectF(12.0, 11.0, 40.0, 10.0), 4.0, 4.0)
+        ver_col_w = 96.0
+        src_col_w = 72.0
+        if w >= 320.0:
+            p.drawRoundedRect(QRectF(w - ver_col_w - src_col_w, 11.0, 32.0, 10.0), 4.0, 4.0)
+            p.drawRoundedRect(QRectF(w - ver_col_w, 11.0, 32.0, 10.0), 4.0, 4.0)
+
+        row_h = float(self._row_height)
+        y = header_h + 1.0
+        row_idx = 0
+        right_reserved = (ver_col_w + src_col_w + 16.0) if w >= 320.0 else 24.0
+        text_left = 12.0 + 32.0 + 12.0
+        max_text_w = max(80.0, w - text_left - right_reserved)
+
+        while y < h and row_idx < 16:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(grad)
+            tile_y = y + (row_h - 32.0) / 2.0
+            p.drawRoundedRect(QRectF(12.0, tile_y, 32.0, 32.0), 8.0, 8.0)
+
+            tr = self._TITLE_RATIOS[row_idx % len(self._TITLE_RATIOS)]
+            sr = self._SUB_RATIOS[row_idx % len(self._SUB_RATIOS)]
+            title_y = y + (row_h - 28.0) / 2.0
+            p.drawRoundedRect(QRectF(text_left, title_y, max(64.0, max_text_w * tr), 12.0), 4.0, 4.0)
+            p.drawRoundedRect(QRectF(text_left, title_y + 18.0, max(48.0, max_text_w * sr), 10.0), 4.0, 4.0)
+
+            if w >= 320.0:
+                pill_y = y + (row_h - 12.0) / 2.0
+                p.drawRoundedRect(QRectF(w - ver_col_w - src_col_w, pill_y, 44.0, 12.0), 4.0, 4.0)
+                p.drawRoundedRect(QRectF(w - ver_col_w, pill_y, 68.0, 12.0), 4.0, 4.0)
+
+            p.setPen(QPen(self._hairline, 1.0))
+            p.drawLine(0, int(y + row_h - 1.0), int(w), int(y + row_h - 1.0))
+            y += row_h
+            row_idx += 1
+
+        p.end()
+
+
 class TableWithEmptyState(QWidget):
-    """Wraps a table widget with a clean centered empty-state guide when rowCount() == 0."""
+    """Wraps a table widget with a clean centered empty-state guide and optional loading skeleton."""
 
     def __init__(self, table: QWidget, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.table = table
         self._icon_name = "music"
         self._cta_cb: Callable[[], None] | None = None
+        self._is_empty = True
+        self._is_loading = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -278,8 +429,10 @@ class TableWithEmptyState(QWidget):
         vbox.addStretch(1)
         outer.addWidget(inner, 8)
         outer.addStretch(1)
+        self.loading_pane = SearchSkeletonWidget()
         self.stack.addWidget(self.empty_pane)
         self.stack.addWidget(table)
+        self.stack.addWidget(self.loading_pane)
 
     def _on_cta_clicked(self) -> None:
         if self._cta_cb is not None:
@@ -308,8 +461,214 @@ class TableWithEmptyState(QWidget):
     def set_icon_color(self, color_hex: str) -> None:
         self.icon_label.setPixmap(make_pixmap(self._icon_name, color_hex, size=32))
 
+    def set_skeleton_theme(
+        self,
+        *,
+        bg_hex: str,
+        base_hex: str,
+        highlight_hex: str,
+        hairline_hex: str,
+    ) -> None:
+        self.loading_pane.set_theme_colors(
+            bg_hex=bg_hex,
+            base_hex=base_hex,
+            highlight_hex=highlight_hex,
+            hairline_hex=hairline_hex,
+        )
+
+    def set_skeleton_row_height(self, row_h: int) -> None:
+        self.loading_pane.set_row_height(row_h)
+
     def set_empty(self, is_empty: bool) -> None:
-        self.stack.setCurrentIndex(0 if is_empty else 1)
+        self._is_empty = bool(is_empty)
+        if not self._is_loading:
+            self.stack.setCurrentIndex(0 if self._is_empty else 1)
+
+    def set_loading(self, loading: bool) -> None:
+        self._is_loading = bool(loading)
+        if self._is_loading:
+            self.stack.setCurrentIndex(2)
+        else:
+            self.stack.setCurrentIndex(0 if self._is_empty else 1)
+
+
+class AutoFitTableColumns(QObject):
+    """Keeps metadata columns single-line/unclipped, lets main column resize freely, and snaps right edge flush to viewport."""
+
+    def __init__(
+        self,
+        table: QTableWidget,
+        *,
+        stretch_col: int,
+        fit_cols: dict[int, tuple[str, ...]],
+        fixed_cols: dict[int, int] | None = None,
+        min_stretch_w: int = 200,
+        max_fit_w: int = 220,
+        max_fit_widths: dict[int, int] | None = None,
+        extra_pad: int = 34,
+    ) -> None:
+        super().__init__(table)
+        self._table = table
+        self._stretch_col = stretch_col
+        self._fit_cols = dict(fit_cols)
+        self._fixed_cols = dict(fixed_cols or {})
+        self._min_stretch_w = min_stretch_w
+        self._max_fit_w = max_fit_w
+        self._max_fit_widths = dict(max_fit_widths or {})
+        self._extra_pad = extra_pad
+        self._font_px = 12
+        self._min_widths: dict[int, int] = {}
+        self._user_widened_stretch = False
+        self._internal_resize = False
+
+        header = table.horizontalHeader()
+        header.setStretchLastSection(False)
+        for col in range(table.columnCount()):
+            if col in self._fixed_cols:
+                header.setSectionResizeMode(col, QHeaderView.ResizeMode.Fixed)
+                table.setColumnWidth(col, self._fixed_cols[col])
+            else:
+                header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+        header.sectionResized.connect(self._on_section_resized)
+        table.viewport().installEventFilter(self)
+        self.refit(font_px=self._font_px, reset_stretch=True)
+
+    def min_width_for(self, col: int) -> int:
+        if col == self._stretch_col:
+            return self._min_stretch_w
+        if col in self._fixed_cols:
+            return self._fixed_cols[col]
+        return self._min_widths.get(col, 56)
+
+    def _compute_col_min_width(self, col: int) -> int:
+        tbl = self._table
+        cell_font = QFont(tbl.font())
+        cell_font.setPixelSize(max(self._font_px, cell_font.pixelSize() if cell_font.pixelSize() > 0 else 0))
+        hdr_font = QFont(cell_font)
+        hdr_font.setWeight(QFont.Weight.DemiBold)
+        fm_cell = QFontMetrics(cell_font)
+        fm_hdr = QFontMetrics(hdr_font)
+
+        hdr_item = tbl.horizontalHeaderItem(col)
+        max_w = fm_hdr.horizontalAdvance(hdr_item.text()) if hdr_item is not None else 0
+        for sample in self._fit_cols.get(col, ()):
+            max_w = max(max_w, fm_cell.horizontalAdvance(sample))
+        for row in range(tbl.rowCount()):
+            it = tbl.item(row, col)
+            if it is None:
+                continue
+            txt = it.text()
+            if txt:
+                max_w = max(max_w, fm_cell.horizontalAdvance(txt))
+            primary = it.data(ROLE_PRIMARY)
+            if primary:
+                max_w = max(max_w, fm_hdr.horizontalAdvance(str(primary)))
+        cap = self._max_fit_widths.get(col, self._max_fit_w)
+        return min(cap, max(56, max_w + self._extra_pad))
+
+    def _flexible_right_cols(self, after_col: int) -> list[int]:
+        return [
+            c
+            for c in range(after_col + 1, self._table.columnCount())
+            if c not in self._fixed_cols
+        ]
+
+    def _snap_right_edge(self, *, changed_col: int | None = None) -> None:
+        vp_w = self._table.viewport().width()
+        if vp_w <= 0:
+            return
+        n = self._table.columnCount()
+        total_w = sum(self._table.columnWidth(c) for c in range(n))
+        if total_w == vp_w:
+            return
+
+        if total_w < vp_w:
+            gap = vp_w - total_w
+            if changed_col is not None:
+                right_flex = self._flexible_right_cols(changed_col)
+                absorb_col = right_flex[0] if right_flex else (
+                    self._stretch_col if changed_col != self._stretch_col else changed_col
+                )
+            else:
+                absorb_col = self._stretch_col
+            self._table.setColumnWidth(absorb_col, self._table.columnWidth(absorb_col) + gap)
+            return
+
+        # total_w > vp_w: reclaim slack above minimums so right edge stays snapped flush unless user intentionally widened stretch_col past viewport
+        overflow = total_w - vp_w
+        if changed_col == self._stretch_col:
+            candidates = self._flexible_right_cols(self._stretch_col)
+        elif changed_col is not None:
+            candidates = self._flexible_right_cols(changed_col)
+            if self._stretch_col != changed_col and self._stretch_col not in candidates:
+                candidates.append(self._stretch_col)
+        else:
+            candidates = [self._stretch_col] + [
+                c for c in range(n) if c != self._stretch_col and c not in self._fixed_cols
+            ]
+
+        for col in candidates:
+            if overflow <= 0:
+                break
+            cur_w = self._table.columnWidth(col)
+            floor_w = self.min_width_for(col)
+            slack = max(0, cur_w - floor_w)
+            if slack > 0:
+                take = min(overflow, slack)
+                self._table.setColumnWidth(col, cur_w - take)
+                overflow -= take
+
+    def refit(self, *, font_px: int | None = None, reset_stretch: bool = False) -> None:
+        if font_px is not None:
+            self._font_px = 14 if font_px >= 14 else 12
+        if reset_stretch:
+            self._user_widened_stretch = False
+        self._internal_resize = True
+        try:
+            for col, fixed_w in self._fixed_cols.items():
+                self._table.setColumnWidth(col, fixed_w)
+            for col in self._fit_cols:
+                req = self._compute_col_min_width(col)
+                self._min_widths[col] = req
+                if self._table.columnWidth(col) < req or reset_stretch:
+                    self._table.setColumnWidth(col, req)
+            self._snap_right_edge(changed_col=None)
+        finally:
+            self._internal_resize = False
+
+    def _on_section_resized(self, col: int, _old_size: int, new_size: int) -> None:
+        if self._internal_resize:
+            return
+        self._internal_resize = True
+        try:
+            floor_w = self.min_width_for(col)
+            if new_size < floor_w:
+                self._table.setColumnWidth(col, floor_w)
+            self._snap_right_edge(changed_col=col)
+            vp_w = self._table.viewport().width()
+            total_w = sum(self._table.columnWidth(c) for c in range(self._table.columnCount()))
+            if col == self._stretch_col:
+                self._user_widened_stretch = vp_w > 0 and total_w > vp_w
+        finally:
+            self._internal_resize = False
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.Resize:
+            try:
+                if watched is self._table.viewport() and not self._internal_resize:
+                    self._internal_resize = True
+                    try:
+                        vp_w = self._table.viewport().width()
+                        total_w = sum(self._table.columnWidth(c) for c in range(self._table.columnCount()))
+                        if not self._user_widened_stretch or total_w < vp_w:
+                            self._snap_right_edge(changed_col=None)
+                            if total_w <= vp_w:
+                                self._user_widened_stretch = False
+                    finally:
+                        self._internal_resize = False
+            except RuntimeError:
+                return False
+        return super().eventFilter(watched, event)
 
 
 class FluxSearchBox(QFrame):
@@ -369,13 +728,9 @@ class FluxSearchBox(QFrame):
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         if watched is self.edit:
             if event.type() == QEvent.Type.FocusIn:
-                self.setProperty("focused", "true")
-                self.style().unpolish(self)
-                self.style().polish(self)
+                set_widget_prop(self, "focused", "true")
             elif event.type() == QEvent.Type.FocusOut:
-                self.setProperty("focused", "false")
-                self.style().unpolish(self)
-                self.style().polish(self)
+                set_widget_prop(self, "focused", "false")
         return super().eventFilter(watched, event)
 
 
@@ -457,12 +812,8 @@ class ToastManager(QObject):
 
     def show_toast(self, message: str, *, level: str = "info", duration_ms: int = 3200) -> None:
         self._timer.stop()
-        self._banner.setProperty("toastLevel", level)
-        self._banner.style().unpolish(self._banner)
-        self._banner.style().polish(self._banner)
-        self._accent_bar.setProperty("toastLevel", level)
-        self._accent_bar.style().unpolish(self._accent_bar)
-        self._accent_bar.style().polish(self._accent_bar)
+        set_widget_prop(self._banner, "toastLevel", level)
+        set_widget_prop(self._accent_bar, "toastLevel", level)
         self._label.setText(message)
         self._banner.adjustSize()
         self._reposition()
@@ -711,11 +1062,42 @@ class PaletteCommand:
     callback: Callable[[], None]
 
 
-class CommandPaletteDialog(QDialog):
+class ThemedDialog(QDialog):
+    """Base modal dialog keeping Windows 10/11 native titlebar colors synced with ThemePalette."""
+
+    def __init__(self, palette: ThemePalette | None = None, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._palette: ThemePalette | None = palette
+
+    def apply_titlebar_theme(self, palette: ThemePalette | None = None) -> None:
+        if palette is not None:
+            self._palette = palette
+        if self._palette is None:
+            return
+        apply_windows_titlebar_theme(
+            self,
+            is_dark=self._palette.is_dark,
+            caption_hex=self._palette.chrome,
+            text_hex=self._palette.text,
+            border_hex=self._palette.hairline,
+        )
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        self.apply_titlebar_theme()
+
+
+class CommandPaletteDialog(ThemedDialog):
     """Quick keyboard command launcher (`Ctrl+K`)."""
 
-    def __init__(self, commands: list[PaletteCommand], parent: QWidget | None = None) -> None:
-        super().__init__(parent)
+    def __init__(
+        self,
+        commands: list[PaletteCommand],
+        parent: QWidget | None = None,
+        *,
+        palette: ThemePalette | None = None,
+    ) -> None:
+        super().__init__(palette, parent)
         self.setWindowTitle("指令面板")
         self.setMinimumWidth(520)
         self.resize(520, 360)
@@ -781,24 +1163,6 @@ class CommandPaletteDialog(QDialog):
                 self.reject()
                 return True
         return super().eventFilter(watched, event)
-
-
-def make_color_dot_icon(color_hex: str, size: int = 12) -> QIcon:
-    """Create a crisp 2x circular color dot icon for menus, pills, and custom pickers."""
-    dpr = 2
-    px = size * dpr
-    pm = QPixmap(px, px)
-    pm.fill(Qt.GlobalColor.transparent)
-    pm.setDevicePixelRatio(float(dpr))
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    margin = 1.0
-    diam = float(size) - margin * 2.0
-    p.setPen(QPen(QColor(0, 0, 0, 42), 0.75))
-    p.setBrush(QColor(color_hex))
-    p.drawEllipse(QRectF(margin, margin, diam, diam))
-    p.end()
-    return QIcon(pm)
 
 
 class AccentSwatchButton(QAbstractButton):
@@ -1102,6 +1466,7 @@ class SafeComboBox(QComboBox):
         view = self.view()
         if view is not None:
             view.setFrameShape(QFrame.Shape.NoFrame)
+            view.setTextElideMode(Qt.TextElideMode.ElideRight)
             view.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
             container = view.parentWidget()
             if container is not None and not self._popup_configured:
@@ -1129,16 +1494,51 @@ class SafeComboBox(QComboBox):
         if container is None:
             return
         visible_count = min(self.count(), self.maxVisibleItems())
+        target_w = max(container.width(), self.width())
+        target_h = container.height()
         if visible_count > 0:
+            fm_self = QFontMetrics(self.font())
+            fm_view = QFontMetrics(view.font())
+            max_text_w = max(
+                (
+                    max(
+                        fm_self.horizontalAdvance(self.itemText(i)),
+                        fm_view.horizontalAdvance(self.itemText(i)),
+                    )
+                    for i in range(self.count())
+                ),
+                default=0,
+            )
+            sb_extra = 16 if self.count() > self.maxVisibleItems() else 0
+            # QSS 4px*2 view padding + 8px*2 item padding + 2px border + CJK/semibold margin
+            needed_w = max_text_w + 46 + sb_extra
+            screen = self.screen()
+            max_screen_w = (screen.availableGeometry().width() - 24) if screen is not None else 640
+            target_w = min(max_screen_w, max(target_w, needed_w))
             row_h = max(28, view.sizeHintForRow(0))
             # Account for QSS 4px top+bottom padding + 1px top+bottom border + 2px clearance
             needed_h = visible_count * row_h + 12
-            if container.height() < needed_h:
-                container.resize(container.width(), needed_h)
-                view.resize(container.size())
-        combo_bottom = self.mapToGlobal(QPoint(0, self.height())).y()
-        if container.y() >= combo_bottom - 2:
-            container.move(container.x(), combo_bottom + 2)
+            target_h = max(target_h, needed_h)
+        if container.width() != target_w or container.height() != target_h:
+            container.resize(target_w, target_h)
+            view.resize(container.size())
+        combo_tl = self.mapToGlobal(QPoint(0, 0))
+        combo_bottom = combo_tl.y() + self.height()
+        new_x = container.x()
+        new_y = combo_bottom + 2 if container.y() >= combo_bottom - 2 else container.y()
+        if target_w > self.width():
+            # Right-align when widening would push past the window or screen right edge
+            win = self.window()
+            win_right = (win.mapToGlobal(QPoint(win.width(), 0)).x() - 8) if win is not None else None
+            screen = self.screen()
+            scr_right = (screen.availableGeometry().right() - 8) if screen is not None else None
+            bound_right = min(v for v in (win_right, scr_right) if v is not None) if (win_right or scr_right) else None
+            if bound_right is not None and new_x + target_w > bound_right:
+                new_x = combo_tl.x() + self.width() - target_w
+                if screen is not None:
+                    new_x = max(screen.availableGeometry().left() + 8, new_x)
+        if new_x != container.x() or new_y != container.y():
+            container.move(new_x, new_y)
 
 
 class SafeDoubleSpinBox(QDoubleSpinBox):
@@ -1155,93 +1555,103 @@ class SafeDoubleSpinBox(QDoubleSpinBox):
         super().wheelEvent(event)
 
 
-class QualityBadgeButton(QPushButton):
-    """Color-coded quality badge with an integrated source dropdown when multiple sources exist."""
+class QualityBadgeButton(SafeComboBox):
+    """Color-coded quality badge sharing SafeComboBox's unified dropdown popup and animation."""
 
     option_selected = Signal(int)
 
     def __init__(self, text: str = "未選取歌曲", parent: QWidget | None = None) -> None:
-        super().__init__(text, parent)
+        super().__init__(parent)
         self.setObjectName("QualityBadge")
         self.setProperty("qualityState", "neutral")
         self.setProperty("hasDropdown", "false")
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setCursor(Qt.CursorShape.ArrowCursor)
-        self._options: list[tuple[str, Any]] = []
-        self._current_index: int = -1
-        self.clicked.connect(self._on_clicked)
+        self._display_text = text
+        self.activated.connect(self._on_activated)
+
+    def text(self) -> str:
+        return self._display_text
+
+    def setText(self, text: str) -> None:
+        self._display_text = str(text)
+        self.update()
 
     @property
     def has_dropdown(self) -> bool:
-        return len(self._options) >= 2
+        return self.count() >= 2
 
     def option_count(self) -> int:
-        return len(self._options)
+        return self.count()
 
     def current_index(self) -> int:
-        return self._current_index
+        return self.currentIndex()
 
     def option_text(self, index: int) -> str:
-        if 0 <= index < len(self._options):
-            return self._options[index][0]
+        if 0 <= index < self.count():
+            return self.itemText(index)
         return ""
 
     def option_data(self, index: int) -> Any:
-        if 0 <= index < len(self._options):
-            return self._options[index][1]
+        if 0 <= index < self.count():
+            return self.itemData(index)
         return None
 
     def set_options(self, items: list[tuple[str, Any]], current_index: int = 0) -> None:
-        self._options = list(items)
-        if not self._options:
-            self._current_index = -1
+        self.blockSignals(True)
+        self.clear()
+        for label, data in items:
+            self.addItem(label, data)
+        if items:
+            idx = current_index if 0 <= current_index < len(items) else 0
+            self.setCurrentIndex(idx)
         else:
-            self._current_index = current_index if 0 <= current_index < len(self._options) else 0
-        flag = "true" if self.has_dropdown else "false"
-        if self.property("hasDropdown") != flag:
-            self.setProperty("hasDropdown", flag)
-            self.style().unpolish(self)
-            self.style().polish(self)
+            self.setCurrentIndex(-1)
+        self.blockSignals(False)
+        set_widget_prop(self, "hasDropdown", "true" if self.has_dropdown else "false")
         self.setCursor(Qt.CursorShape.PointingHandCursor if self.has_dropdown else Qt.CursorShape.ArrowCursor)
         self.update()
 
     def select_option(self, index: int, *, emit: bool = True) -> None:
-        if not (0 <= index < len(self._options)):
+        if not (0 <= index < self.count()):
             return
-        self._current_index = index
+        self.blockSignals(True)
+        self.setCurrentIndex(index)
+        self.blockSignals(False)
         self.update()
         if emit:
             self.option_selected.emit(index)
 
-    def build_menu(self) -> QMenu:
-        menu = StyledMenu(self)
-        menu.setMinimumWidth(max(240, self.width()))
-        check_hex = self.palette().text().color().name()
-        blank_pm = QPixmap(14, 14)
-        blank_pm.fill(Qt.GlobalColor.transparent)
-        blank_icon = QIcon(blank_pm)
-        check_icon = make_icon("check", check_hex, size=14)
-        for idx, (label, _data) in enumerate(self._options):
-            icon = check_icon if idx == self._current_index else blank_icon
-            act = menu.addAction(icon, label)
-            act.triggered.connect(lambda _checked=False, i=idx: self.select_option(i, emit=True))
-        return menu
+    def _on_activated(self, index: int) -> None:
+        if 0 <= index < self.count():
+            self.option_selected.emit(index)
 
-    def _on_clicked(self) -> None:
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if not self.has_dropdown:
+            event.ignore()
+            return
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if not self.has_dropdown:
+            event.ignore()
+            return
+        super().keyPressEvent(event)
+
+    def showPopup(self) -> None:
         if not self.has_dropdown:
             return
-        menu = self.build_menu()
-        pos = self.mapToGlobal(QPoint(0, self.height() + 4))
-        menu.exec(pos)
+        super().showPopup()
 
     def paintEvent(self, event: QPaintEvent) -> None:
         _ = event
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        opt = QStyleOptionButton()
+        opt = QStyleOptionComboBox()
         self.initStyleOption(opt)
-        opt.text = ""
-        self.style().drawControl(QStyle.ControlElement.CE_PushButtonBevel, opt, p, self)
+        opt.currentText = ""
+        opt.subControls = QStyle.SubControl.SC_ComboBoxFrame
+        self.style().drawComplexControl(QStyle.ComplexControl.CC_ComboBox, opt, p, self)
 
         left_pad = 10
         right_pad = 28 if self.has_dropdown else 10
@@ -1250,7 +1660,7 @@ class QualityBadgeButton(QPushButton):
         p.setPen(fg)
         p.setFont(self.font())
         fm = QFontMetrics(self.font())
-        elided = fm.elidedText(self.text(), Qt.TextElideMode.ElideRight, text_rect.width())
+        elided = fm.elidedText(self._display_text, Qt.TextElideMode.ElideRight, text_rect.width())
         p.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided)
 
         if self.has_dropdown:

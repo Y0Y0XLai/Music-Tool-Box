@@ -18,9 +18,9 @@ def test_get_app_root_source_mode_and_frozen_portable_mode(tmp_path: Path, monke
     repo_root = Path(__file__).resolve().parents[1]
     assert config.get_app_root() == repo_root
 
-    portable_dir = tmp_path / "MusicToolBoxPortable"
+    portable_dir = tmp_path / "MusicToolboxPortable"
     portable_dir.mkdir(parents=True)
-    fake_exe = portable_dir / "MusicToolBox.exe"
+    fake_exe = portable_dir / "MusicToolbox.exe"
     fake_meipass = portable_dir / "_internal"
     (fake_meipass / "packaging").mkdir(parents=True)
     icon_file = fake_meipass / "packaging" / "icon.ico"
@@ -49,10 +49,10 @@ def test_get_app_root_source_mode_and_frozen_portable_mode(tmp_path: Path, monke
     raw_saved = json.loads(saved_path.read_text(encoding="utf-8"))
     assert raw_saved["output_dir"] == "output"
 
-    relocated_dir = tmp_path / "MovedElsewhere" / "MusicToolBox"
+    relocated_dir = tmp_path / "MovedElsewhere" / "MusicToolbox"
     relocated_dir.mkdir(parents=True)
     (relocated_dir / "settings.json").write_text(saved_path.read_text(encoding="utf-8"), encoding="utf-8")
-    monkeypatch.setattr(sys, "executable", str(relocated_dir / "MusicToolBox.exe"))
+    monkeypatch.setattr(sys, "executable", str(relocated_dir / "MusicToolbox.exe"))
     after_move = config.load_settings()
     assert after_move.output_dir == str(relocated_dir / "output")
 
@@ -60,13 +60,13 @@ def test_get_app_root_source_mode_and_frozen_portable_mode(tmp_path: Path, monke
     custom_out = tmp_path / "ExternalMusicLibrary"
     after_move.output_dir = str(custom_out)
     config.save_settings(after_move)
-    relocated_dir_2 = tmp_path / "ThirdLocation" / "MusicToolBox"
+    relocated_dir_2 = tmp_path / "ThirdLocation" / "MusicToolbox"
     relocated_dir_2.mkdir(parents=True)
     (relocated_dir_2 / "settings.json").write_text(
         (relocated_dir / "settings.json").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
-    monkeypatch.setattr(sys, "executable", str(relocated_dir_2 / "MusicToolBox.exe"))
+    monkeypatch.setattr(sys, "executable", str(relocated_dir_2 / "MusicToolbox.exe"))
     assert config.load_settings().output_dir == str(custom_out)
 
 

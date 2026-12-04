@@ -1,13 +1,14 @@
-"""Window chrome controller: sidebar/inspector animations, brand menu, tray, shortcuts, and theme management."""
+"""Window chrome controller: sidebar/inspector animations, tray, shortcuts, and theme management."""
 
 from __future__ import annotations
 
 import os
+import time
 from dataclasses import replace
 from typing import Any
 
 from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QTimer, QVariantAnimation, Qt
-from PySide6.QtGui import QColor, QIcon, QKeySequence, QShortcut
+from PySide6.QtGui import QColor, QCursor, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
@@ -23,11 +24,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..config import SEARCH_HISTORY_LIMIT, get_resource_path, save_settings
+from ..config import SEARCH_HISTORY_LIMIT, resolve_app_icon_path, save_settings
 from ..lyrics_service import parse_line_timestamp_sec
-from ..updater import APP_VERSION
-from .icons import make_icon, make_pixmap
-from .main_window_builders import NAV_COLLAPSED_WIDTH, NAV_EXPANDED_WIDTH
+from .icons import (
+    make_blank_icon,
+    make_color_dot_icon,
+    make_icon,
+    make_menu_color_dot_icon,
+    make_text_check_icon,
+)
+from .main_window_builders import BRAND_SLOT_WIDTH, NAV_COLLAPSED_WIDTH, NAV_EXPANDED_WIDTH
 from .theme import (
     ACCENT_COLOR_OPTIONS,
     UNIFIED_THEME_OPTIONS,
@@ -47,7 +53,7 @@ from .widgets import (
     PaletteCommand,
     SearchHistoryPopup,
     StyledMenu,
-    make_color_dot_icon,
+    set_widget_prop,
 )
 from .win_chrome import apply_windows_titlebar_theme, bring_window_to_front
 
@@ -76,12 +82,28 @@ class _ChromeMixin:
         return self.isVisible() and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
 
     def _set_sidebar_labels_visible(self, show_labels: bool) -> None:
+        if hasattr(self, "_side_vbox"):
+            if show_labels:
+                self._side_vbox.setContentsMargins(8, 4, 8, 12)
+            else:
+                self._side_vbox.setContentsMargins(4, 4, 4, 12)
         for btn in self._nav_buttons:
             btn.set_collapsed(not show_labels)
 
+    def _sync_brand_placement(self, sidebar_width: int) -> None:
+        """Keep the persistent brand overlay pinned at x=NAV_COLLAPSED_WIDTH and lock the fixed search box."""
+        slot_w = max(0, NAV_EXPANDED_WIDTH - int(sidebar_width))
+        if hasattr(self, "toolbar_brand_slot"):
+            self.toolbar_brand_slot.setFixedWidth(slot_w)
+        if hasattr(self, "brand_header_wrap"):
+            self.brand_header_wrap.setGeometry(NAV_COLLAPSED_WIDTH, 0, BRAND_SLOT_WIDTH, 48)
+            self.brand_header_wrap.raise_()
+
     def _apply_sidebar_state(self) -> None:
-        self.nav_sidebar.setFixedWidth(NAV_EXPANDED_WIDTH if self._sidebar_expanded else NAV_COLLAPSED_WIDTH)
+        target_w = NAV_EXPANDED_WIDTH if self._sidebar_expanded else NAV_COLLAPSED_WIDTH
+        self.nav_sidebar.setFixedWidth(target_w)
         self._set_sidebar_labels_visible(self._sidebar_expanded)
+        self._sync_brand_placement(target_w)
 
     def _save_persisted_settings(self, **updates: Any) -> None:
         self._persisted_settings = replace(self._persisted_settings, **updates)
@@ -89,7 +111,7 @@ class _ChromeMixin:
         save_settings(self._persisted_settings, path=self._settings_path)
 
     def toggle_sidebar(self, _checked: bool = False, *, animate: bool | None = None) -> None:
-        """Toggle unified left navigation between 192px and 56px with smooth transition and zero Inspector jump."""
+        """Toggle full-height left navigation between expanded (240px) and mini-rail (76px) with zero search/inspector jump."""
         if self._sidebar_anim is not None:
             self._sidebar_anim.stop()
             self._sidebar_anim = None
@@ -104,7 +126,7 @@ class _ChromeMixin:
         target_w = NAV_EXPANDED_WIDTH if self._sidebar_expanded else NAV_COLLAPSED_WIDTH
         self.sidebar_toggle_btn.setChecked(self._sidebar_expanded)
         self.sidebar_toggle_btn.setIcon(
-            make_icon("sidebar", self._palette.text if self._sidebar_expanded else self._palette.muted, size=16)
+            make_icon("sidebar", self._palette.text if self._sidebar_expanded else self._palette.muted, size=20)
         )
 
         if self._persisted_settings.sidebar_visible != self._sidebar_expanded:
@@ -120,9 +142,10 @@ class _ChromeMixin:
             return
 
         expanding = target_w > cur_w
-        if not expanding:
-            self._set_sidebar_labels_visible(False)
-        revealed = [not expanding]
+        # Keep horizontal layout throughout the slide so nav icons stay locked at x=37px (within 1px of collapsed 38px)
+        # instead of jumping to center when collapsing or drifting rightward when expanding.
+        if expanding:
+            self._set_sidebar_labels_visible(True)
 
         anim = QVariantAnimation(self)
         anim.setDuration(180)
@@ -133,9 +156,7 @@ class _ChromeMixin:
         def _on_step(val: Any) -> None:
             w = int(val)
             self.nav_sidebar.setFixedWidth(w)
-            if expanding and not revealed[0] and w >= 132:
-                revealed[0] = True
-                self._set_sidebar_labels_visible(True)
+            self._sync_brand_placement(w)
             self._lock_inspector_width(kept_w)
 
         def _on_done() -> None:
@@ -159,7 +180,7 @@ class _ChromeMixin:
 
         self.view_toggle_btn.setChecked(show)
         self.view_toggle_btn.setIcon(
-            make_icon("panel_right", self._palette.text if show else self._palette.muted, size=16)
+            make_icon("panel_right", self._palette.text if show else self._palette.muted, size=18)
         )
         if not was_running and show == self.inspector_pane.isVisible():
             return
@@ -228,52 +249,7 @@ class _ChromeMixin:
         self._inspector_hidden_by_user = not show
         self._animate_inspector_visibility(show, animate=animate)
 
-    # --- Brand App Menu, System Tray & Shortcuts ---
-
-    def _build_app_menu(self) -> QMenu:
-        """Build top-left compact app menu tailored for Music Tool Box."""
-        menu = StyledMenu(self)
-        menu.setMinimumWidth(196)
-        text_col = self._palette.text
-        self._app_menu_icon_names = [
-            "file_audio",
-            "folder_plus",
-            "folder_open",
-            "terminal",
-            "settings",
-            "arrow_up_circle",
-            "log_out",
-        ]
-        act_local = menu.addAction(make_icon("file_audio", text_col, size=14), "開啟本地音檔...")
-        act_batch = menu.addAction(make_icon("folder_plus", text_col, size=14), "開啟批次資料夾...")
-        act_output = menu.addAction(make_icon("folder_open", text_col, size=14), "開啟輸出資料夾")
-        menu.addSeparator()
-        act_cmd = menu.addAction(make_icon("terminal", text_col, size=14), "指令面板")
-        act_settings = menu.addAction(make_icon("settings", text_col, size=14), "設定")
-        menu.addSeparator()
-        act_ver = menu.addAction(f"Version {APP_VERSION}")
-        act_ver.setEnabled(False)
-        act_update = menu.addAction(make_icon("arrow_up_circle", text_col, size=14), "檢查更新")
-        menu.addSeparator()
-        act_quit = menu.addAction(make_icon("log_out", text_col, size=14), "退出")
-
-        act_local.triggered.connect(self._pick_local_file)
-        act_batch.triggered.connect(self._pick_batch_folder)
-        act_output.triggered.connect(self._open_output_dir)
-        act_cmd.triggered.connect(self.open_command_palette)
-        act_settings.triggered.connect(self._open_settings)
-        act_update.triggered.connect(lambda: self.check_for_updates_async(silent=False))
-        act_quit.triggered.connect(self._quit_completely)
-        return menu
-
-    def _show_app_menu(self) -> None:
-        self._set_widget_prop(self.app_menu_btn, "menuOpen", "true")
-        menu = self._build_app_menu()
-        try:
-            pos = self.app_menu_btn.mapToGlobal(QPoint(0, self.app_menu_btn.height() + 4))
-            menu.exec(pos)
-        finally:
-            self._set_widget_prop(self.app_menu_btn, "menuOpen", "false")
+    # --- System Tray & Shortcuts ---
 
     def _build_tray_menu(self) -> QMenu:
         """Build concise tray menu ordered consistently with in-app navigation."""
@@ -347,10 +323,10 @@ class _ChromeMixin:
             return
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
-        icon_path = get_resource_path("packaging/icon.ico")
-        icon = QIcon(str(icon_path)) if icon_path.is_file() else self.windowIcon()
+        icon_path = resolve_app_icon_path()
+        icon = QIcon(str(icon_path)) if icon_path is not None else self.windowIcon()
         tray = QSystemTrayIcon(icon, self)
-        tray.setToolTip("Music Tool Box")
+        tray.setToolTip("Music Toolbox")
         tray.setContextMenu(self._build_tray_menu())
         tray.activated.connect(self._on_tray_activated)
         tray.show()
@@ -631,16 +607,9 @@ class _ChromeMixin:
             commands.append(
                 PaletteCommand("開始執行佇列下載", f"共 {len(self._gd_queue)} 筆任務紀錄", "", self._trigger_gd_queue_download)
             )
-        CommandPaletteDialog(commands, parent=self).exec()
+        CommandPaletteDialog(commands, palette=self._palette, parent=self).exec()
 
     # --- Theme, Icons, Adaptive Accent ---
-
-    def _theme_btn_label(self) -> str:
-        return {
-            "system": "System",
-            "light": "Light",
-            "dark": "Dark",
-        }.get(self.settings.theme_mode, "System")
 
     def apply_theme_settings(
         self,
@@ -677,28 +646,62 @@ class _ChromeMixin:
             nxt = "light"
         self.apply_theme_settings(theme_mode=nxt, theme_preset="default")
 
-    def _show_preset_preview_menu(self) -> None:
+    def _build_preset_preview_menu(
+        self,
+    ) -> tuple[StyledMenu, dict[Any, tuple[str, str]], dict[Any, str], Any, Any]:
         menu = StyledMenu(self)
         active_tid = theme_id_from_settings(self.settings.theme_mode, self.settings.theme_preset)
+        accent_fg = accent_fg_hex(self._palette.accent)
+        check_icon = make_text_check_icon(self._palette.text, accent_fg, size=16)
+        blank_icon = make_blank_icon(16)
+
         theme_actions: dict[Any, tuple[str, str]] = {}
         for tid, label, mode, preset in UNIFIED_THEME_OPTIONS:
-            prefix = "✓ " if tid == active_tid else "   "
-            act = menu.addAction(f"{prefix}{label}")
+            act = menu.addAction(check_icon if tid == active_tid else blank_icon, label)
             theme_actions[act] = (mode, preset)
 
         menu.addSeparator()
-        accent_menu = menu.addMenu("Accent Color")
+        accent_menu = menu.addMenu(blank_icon, "Accent Color")
         accent_actions: dict[Any, str] = {}
         preset_def = resolve_theme_palette(is_dark=self._is_dark, preset=self.settings.theme_preset).accent
+        preset_hexes = {hx for hx, _ in ACCENT_COLOR_OPTIONS}
         for hex_val, lbl in ACCENT_COLOR_OPTIONS:
-            mark = "✓ " if self.settings.accent_color == hex_val else "   "
-            a_act = accent_menu.addAction(make_color_dot_icon(hex_val or preset_def, size=12), f"{mark}{lbl}")
+            dot_icon = make_menu_color_dot_icon(
+                hex_val or preset_def,
+                checked=(self.settings.accent_color == hex_val),
+                size=16,
+            )
+            a_act = accent_menu.addAction(dot_icon, lbl)
             accent_actions[a_act] = hex_val
         accent_menu.addSeparator()
-        act_custom_accent = accent_menu.addAction("Custom...")
+        is_custom_accent = bool(self.settings.accent_color) and self.settings.accent_color not in preset_hexes
+        custom_icon = (
+            make_menu_color_dot_icon(
+                self.settings.accent_color,
+                checked=True,
+                size=16,
+            )
+            if is_custom_accent
+            else make_blank_icon(16)
+        )
+        act_custom_accent = accent_menu.addAction(custom_icon, "Custom...")
 
         menu.addSeparator()
-        act_more = menu.addAction("Appearance Settings...")
+        act_more = menu.addAction(blank_icon, "Appearance Settings...")
+        return menu, theme_actions, accent_actions, act_custom_accent, act_more
+
+    def _show_preset_preview_menu(self) -> None:
+        if time.monotonic() < getattr(self, "_preset_menu_suppress_until", 0.0):
+            self._preset_menu_suppress_until = 0.0
+            return
+        menu, theme_actions, accent_actions, act_custom_accent, act_more = self._build_preset_preview_menu()
+
+        def _on_hide() -> None:
+            pill = self.status_preset_pill
+            if pill.rect().contains(pill.mapFromGlobal(QCursor.pos())):
+                self._preset_menu_suppress_until = time.monotonic() + 0.30
+
+        menu.aboutToHide.connect(_on_hide)
 
         menu.adjustSize()
         hint = menu.sizeHint()
@@ -731,18 +734,33 @@ class _ChromeMixin:
             self._open_settings(category_index=3)
 
     def _toggle_24bit_guard(self) -> None:
-        new_val = not self.settings.strict_24bit_only
-        self._save_persisted_settings(strict_24bit_only=new_val)
+        new_val = not self.settings.effective_strict_24bit
+        updates: dict[str, Any] = {"strict_24bit_only": new_val}
+        switched_to_999 = False
+        if new_val and self.settings.gd_audio_br != 999:
+            updates["gd_audio_br"] = 999
+            switched_to_999 = True
+        self._save_persisted_settings(**updates)
         self.pipeline.update_settings(self.settings)
-        if self._current_bundle is not None:
+        self._sync_gd_source_and_quality_controls()
+        if switched_to_999 and self._mode == "gd" and self._current_bundle is not None and not self._is_busy:
+            self._load_candidate_bundle(self._current_bundle.selected_track)
+        elif self._current_bundle is not None:
             self._refresh_quality_badge(self._current_bundle)
         self._refresh_status_pills()
         self._refresh_icons(self._palette)
-        self.toast.show_toast("已開啟「24-bit 無損鎖定」" if new_val else "已關閉「24-bit 無損鎖定」")
+        if new_val and switched_to_999:
+            self.toast.show_toast("已開啟「24-bit 無損鎖定」，並同步切換 GD 音質為 24-bit 無損")
+        else:
+            self.toast.show_toast("已開啟「24-bit 無損鎖定」" if new_val else "已關閉「24-bit 無損鎖定」")
 
     def _refresh_status_pills(self) -> None:
         self.status_24bit_pill.setText("24-bit 鎖定")
-        self._set_widget_prop(self.status_24bit_pill, "active", "true" if self.settings.strict_24bit_only else "false")
+        self._set_widget_prop(
+            self.status_24bit_pill,
+            "active",
+            "true" if self.settings.effective_strict_24bit else "false",
+        )
         self.status_preset_pill.setText(theme_label_for_settings(self.settings.theme_mode, self.settings.theme_preset))
         self.status_preset_pill.setIcon(make_color_dot_icon(self._palette.accent, size=10))
 
@@ -819,6 +837,20 @@ class _ChromeMixin:
             if tbl.verticalHeader().defaultSectionSize() != row_h:
                 tbl.verticalHeader().setDefaultSectionSize(row_h)
 
+        skel_base = pal.surface2 if pal.is_dark else pal.hover
+        skel_hi = QColor(pal.border).lighter(135).name() if pal.is_dark else pal.bg
+        for wrap in (self.cand_table_wrap, self.batch_table_wrap, self.queue_table_wrap):
+            wrap.set_skeleton_theme(
+                bg_hex=pal.bg,
+                base_hex=skel_base,
+                highlight_hex=skel_hi,
+                hairline_hex=pal.hairline,
+            )
+            wrap.set_skeleton_row_height(row_h)
+
+        for col_lay in self._table_col_layouts:
+            col_lay.refit(font_px=font_px)
+
         self._refresh_icons(pal)
         self._refresh_status_pills()
         self._retheme_table_foregrounds(pal)
@@ -848,30 +880,22 @@ class _ChromeMixin:
         def _nav_color(active: bool) -> str:
             return pal.accent if active else pal.muted
 
-        self.gd_mode_btn.set_icon("search", _nav_color(self._mode == "gd"))
-        self.local_mode_btn.set_icon("music", _nav_color(self._mode == "local"))
-        self.batch_mode_btn.set_icon("folder", _nav_color(self._mode == "batch"))
-        self.queue_mode_btn.set_icon("queue", _nav_color(self._mode == "queue"))
-
-        theme_icon = {"light": "sun", "dark": "moon"}.get(self.settings.theme_mode, "monitor")
-        theme_lbl = self._theme_btn_label()
-        self.theme_btn.set_icon(theme_icon, pal.muted)
-        self.theme_btn.set_title(theme_lbl)
-        self.theme_btn.setToolTip(f"外觀主題：{theme_lbl}（點擊切換）")
-        self.settings_btn.set_icon("settings", pal.muted)
+        self.gd_mode_btn.set_icon("search", _nav_color(self._mode == "gd"), size=20)
+        self.local_mode_btn.set_icon("music", _nav_color(self._mode == "local"), size=20)
+        self.batch_mode_btn.set_icon("folder", _nav_color(self._mode == "batch"), size=20)
+        self.queue_mode_btn.set_icon("queue", _nav_color(self._mode == "queue"), size=20)
+        self.settings_btn.set_icon("settings", pal.muted, size=20)
 
         primary_fg = accent_fg_hex(pal.accent)
         insp_active = (self._mode != "queue") and (not self._inspector_hidden_by_user)
-        self.sidebar_toggle_btn.setIcon(make_icon("sidebar", pal.text if self._sidebar_expanded else pal.muted, size=16))
-        self.cmd_palette_btn.setIcon(make_icon("terminal", pal.muted, size=16))
-        self.view_toggle_btn.setIcon(make_icon("panel_right", pal.text if insp_active else pal.muted, size=16))
-        self.nav_menu_chevron.setPixmap(make_pixmap("chevron_down", pal.muted, size=10))
+        self.sidebar_toggle_btn.setIcon(make_icon("sidebar", pal.text if self._sidebar_expanded else pal.muted, size=20))
+        self.cmd_palette_btn.setIcon(make_icon("terminal", pal.muted, size=18))
+        self.view_toggle_btn.setIcon(make_icon("panel_right", pal.text if insp_active else pal.muted, size=18))
         self.pick_local_btn.setIcon(make_icon("file_audio", primary_fg, size=16))
-        self.pick_folder_btn.setIcon(make_icon("folder_plus", primary_fg, size=16))
         self.queue_new_btn.setIcon(make_icon("plus", primary_fg, size=16))
         self.batch_select_all_btn.setIcon(make_icon("check_all", pal.muted, size=16))
-        self.batch_match_btn.setIcon(make_icon("sparkles", pal.muted, size=16))
         self.batch_retry_failed_btn.setIcon(make_icon("refresh", pal.muted, size=16))
+        self._refresh_batch_cta_icons(pal)
 
         self.queue_view_start_btn.setIcon(make_icon("play", pal.muted, size=16))
         self.queue_retry_failed_btn.setIcon(make_icon("refresh", pal.muted, size=16))
@@ -895,14 +919,12 @@ class _ChromeMixin:
         self.status_update_pill.setIcon(make_icon("arrow_up_circle", pal.accent, size=14))
 
         self.open_output_btn.setIcon(make_icon("folder_open", pal.muted, size=16))
-        self.status_24bit_pill.setIcon(make_icon("shield", pal.accent if self.settings.strict_24bit_only else pal.muted, size=16))
+        self.status_24bit_pill.setIcon(
+            make_icon("shield", pal.accent if self.settings.effective_strict_24bit else pal.muted, size=16)
+        )
         for act, icon_name in self._tray_actions:
             act.setIcon(make_icon(icon_name, pal.text, size=14))
 
     @staticmethod
     def _set_widget_prop(widget: QWidget, prop: str, val: str) -> None:
-        if widget.property(prop) == val:
-            return
-        widget.setProperty(prop, val)
-        widget.style().unpolish(widget)
-        widget.style().polish(widget)
+        set_widget_prop(widget, prop, val)
