@@ -39,10 +39,10 @@ def test_version_comparison_and_git_remote_detection(tmp_path: Path) -> None:
     git_dir = tmp_path / ".git"
     git_dir.mkdir()
     (git_dir / "config").write_text(
-        '[remote "origin"]\n\turl = https://github.com/octocat/music-tool-box.git\n',
+        '[remote "origin"]\n\turl = https://github.com/octocat/music-toolbox.git\n',
         encoding="utf-8",
     )
-    assert detect_github_repo(tmp_path) == "octocat/music-tool-box"
+    assert detect_github_repo(tmp_path) == "octocat/music-toolbox"
 
 
 def test_check_download_sha256_and_staging_script(tmp_path: Path) -> None:
@@ -62,7 +62,7 @@ def test_check_download_sha256_and_staging_script(tmp_path: Path) -> None:
                     "tag_name": "v0.2.0",
                     "name": "Music Toolbox v0.2.0",
                     "body": "- OLED 純黑主題\n- 獨立封面與歌詞下載",
-                    "html_url": "https://github.com/octocat/music-tool-box/releases/tag/v0.2.0",
+                    "html_url": "https://github.com/octocat/music-toolbox/releases/tag/v0.2.0",
                     "assets": [
                         {
                             "name": "MusicToolbox-v0.2.0-win64-portable.zip",
@@ -84,7 +84,7 @@ def test_check_download_sha256_and_staging_script(tmp_path: Path) -> None:
         return httpx.Response(404)
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        has_upd, rel, msg = check_for_updates("octocat/music-tool-box", current_version="0.1.0", client=client)
+        has_upd, rel, msg = check_for_updates("octocat/music-toolbox", current_version="0.1.0", client=client)
         assert has_upd is True
         assert rel is not None and rel.version == "0.2.0"
         assert "0.2.0" in msg
@@ -140,8 +140,9 @@ def test_version_single_source_repo_resolution_and_rate_limit(tmp_path: Path) ->
     pyproject_ver = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))["project"]["version"]
     assert APP_VERSION == music_toolbox.__version__ == pyproject_ver
 
-    assert normalize_github_repo("HTTPS://GITHUB.COM/Y0Y0XLai/Music-Tool-Box.git") == "Y0Y0XLai/Music-Tool-Box"
-    assert normalize_github_repo("git@github.com:Y0Y0XLai/Music-Tool-Box.git") == "Y0Y0XLai/Music-Tool-Box"
+    assert DEFAULT_GITHUB_REPO == "Y0Y0XLai/Music-Toolbox"
+    assert normalize_github_repo("HTTPS://GITHUB.COM/Y0Y0XLai/Music-Toolbox.git") == "Y0Y0XLai/Music-Toolbox"
+    assert normalize_github_repo("git@github.com:Y0Y0XLai/Music-Toolbox.git") == "Y0Y0XLai/Music-Toolbox"
     assert normalize_github_repo("not-a-valid-repo") == ""
 
     empty_root = tmp_path / "frozen_portable"

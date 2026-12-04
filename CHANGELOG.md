@@ -2,6 +2,11 @@
 
 本專案版本紀錄格式參考 [Keep a Changelog](https://keepachangelog.com/zh-TW/1.1.0/)。
 
+## [0.2.1] - 2026-12-04
+
+### 變更與優化 (Changed)
+- **GitHub 儲存庫與預設更新通道更名為 `Y0Y0XLai/Music-Toolbox`**：同步更新內建更新來源（`DEFAULT_GITHUB_REPO`）、設定頁預設顯示文字、`pyproject.toml` 專案連結、README 徽章與下載連結，徹底清除舊儲存庫路徑殘留。
+
 ## [0.2.0] - 2026-12-04
 
 ### 新增 (Added)

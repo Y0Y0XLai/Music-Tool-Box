@@ -1,6 +1,6 @@
 [project]
 name = "music-toolbox"
-version = "0.2.0"
+version = "0.2.1"
 description = "Desktop music downloader and metadata/cover/verbatim-lyrics embedder powered by GD Studio API and LDDC."
 readme = "README.md"
 license = { text = "GPL-3.0-only" }
@@ -25,10 +25,10 @@ build = [
 music-toolbox = "music_toolbox.app:main"
 
 [project.urls]
-Homepage = "https://github.com/Y0Y0XLai/Music-Tool-Box"
-Repository = "https://github.com/Y0Y0XLai/Music-Tool-Box"
-Issues = "https://github.com/Y0Y0XLai/Music-Tool-Box/issues"
-Changelog = "https://github.com/Y0Y0XLai/Music-Tool-Box/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/Y0Y0XLai/Music-Toolbox"
+Repository = "https://github.com/Y0Y0XLai/Music-Toolbox"
+Issues = "https://github.com/Y0Y0XLai/Music-Toolbox/issues"
+Changelog = "https://github.com/Y0Y0XLai/Music-Toolbox/blob/main/CHANGELOG.md"
 
 [build-system]
 requires = ["hatchling"]

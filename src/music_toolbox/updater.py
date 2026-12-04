@@ -23,7 +23,7 @@ from .formatting import SpeedTracker
 from .models import DownloadCancelledError
 
 APP_VERSION = __version__
-DEFAULT_GITHUB_REPO = "Y0Y0XLai/Music-Tool-Box"
+DEFAULT_GITHUB_REPO = "Y0Y0XLai/Music-Toolbox"
 
 _SEMVER_RE = re.compile(r"^\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?")
 _GITHUB_URL_RE = re.compile(r"github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", re.IGNORECASE)

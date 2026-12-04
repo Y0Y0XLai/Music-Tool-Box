@@ -321,7 +321,7 @@ def test_theme_presets_and_settings_roundtrip(tmp_path: Path) -> None:
         window_maximized=True,
         inspector_width=560,
         search_history=["YOASOBI", "米津玄師"],
-        github_repo="https://github.com/example/music-tool-box.git",
+        github_repo="https://github.com/example/music-toolbox.git",
         check_update_on_startup=True,
         skipped_update_version="0.1.9",
     )
@@ -343,7 +343,7 @@ def test_theme_presets_and_settings_roundtrip(tmp_path: Path) -> None:
     assert loaded.window_maximized is True
     assert loaded.inspector_width == 560
     assert loaded.search_history == ["YOASOBI", "米津玄師"]
-    assert loaded.github_repo == "example/music-tool-box"
+    assert loaded.github_repo == "example/music-toolbox"
     assert loaded.check_update_on_startup is True
     assert loaded.skipped_update_version == "0.1.9"
 

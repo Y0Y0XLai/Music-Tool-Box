@@ -6,8 +6,8 @@
 
 Windows 桌面音樂下載與全標籤內嵌工具 — 一次輸出單一完整音訊檔案，直接內嵌 **歌名、歌手、專輯、曲號／年份、高解析封面與原文歌詞**（支援純單檔無側載，亦可選擇同步產生 `.lrc`）。
 
-[![CI](https://github.com/Y0Y0XLai/Music-Tool-Box/actions/workflows/ci.yml/badge.svg)](https://github.com/Y0Y0XLai/Music-Tool-Box/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Y0Y0XLai/Music-Tool-Box?style=flat-square&label=Release)](https://github.com/Y0Y0XLai/Music-Tool-Box/releases/latest)
+[![CI](https://github.com/Y0Y0XLai/Music-Toolbox/actions/workflows/ci.yml/badge.svg)](https://github.com/Y0Y0XLai/Music-Toolbox/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Y0Y0XLai/Music-Toolbox?style=flat-square&label=Release)](https://github.com/Y0Y0XLai/Music-Toolbox/releases/latest)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0078D4?style=flat-square&logo=windows)
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white)
 ![UI](https://img.shields.io/badge/UI-PySide6--Essentials-41CD52?style=flat-square&logo=qt&logoColor=white)
@@ -51,7 +51,7 @@ Windows 桌面音樂下載與全標籤內嵌工具 — 一次輸出單一完整�
 
 ## 免安裝版下載與使用（Windows）
 
-1. 前往本專案的 [**GitHub Releases**](https://github.com/Y0Y0XLai/Music-Tool-Box/releases/latest) 頁面，下載最新的 `MusicToolbox-v*-win64-portable.zip`（壓縮包約 **31 MiB**，解壓後約 **74 MiB**）。
+1. 前往本專案的 [**GitHub Releases**](https://github.com/Y0Y0XLai/Music-Toolbox/releases/latest) 頁面，下載最新的 `MusicToolbox-v*-win64-portable.zip`（壓縮包約 **31 MiB**，解壓後約 **74 MiB**）。
 2. 將 `.zip` **完整解壓縮**至任意可寫入的資料夾（請勿直接在壓縮檔預覽內啟動，且搬移時請整個 `MusicToolbox\` 資料夾一起搬移）。
 3. 雙擊 `MusicToolbox\MusicToolbox.exe` 即可使用，**無需安裝** Python、Git 或 `uv`，也不會寫入系統登錄檔。
 4. 設定檔 `settings.json`、任務佇列 `tasks.json` 與預設輸出目錄 `output\` 皆儲存在 `MusicToolbox.exe` 同層資料夾；若維持預設輸出目錄，日後整個資料夾搬移至其他磁碟或路徑仍可正常啟動並自動對應至新位置下的 `output\`。
