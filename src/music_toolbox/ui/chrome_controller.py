@@ -345,6 +345,9 @@ class _ChromeMixin:
     def _quit_completely(self) -> None:
         self._force_quit = True
         self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
     def _notify_tray(self, title: str, message: str) -> None:
         if (

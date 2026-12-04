@@ -99,3 +99,117 @@ def test_bring_window_to_front_restores_hidden_and_minimized_without_topmost() -
         assert is_window_topmost(win) is False
     finally:
         win.close()
+
+
+def test_hidden_window_quit_exits_event_loop_and_cleans_tray_and_timers(tmp_path) -> None:
+    """Regression test: quitting from system tray while MainWindow is hidden must exit app.exec() with zero zombie loop."""
+    from PySide6.QtCore import QTimer
+
+    from music_toolbox.models import AppSettings, CloseBehavior
+    from music_toolbox.ui.main_window import MainWindow
+
+    app = _get_app()
+    settings = AppSettings(
+        output_dir=str(tmp_path / "out"),
+        close_behavior=CloseBehavior.MINIMIZE_TO_TRAY,
+        check_update_on_startup=False,
+    )
+    win = MainWindow(settings=settings, settings_path=tmp_path / "settings.json")
+    win.show()
+    app.processEvents()
+
+    # Simulate user minimizing to tray (hiding window) while startup update timer is armed
+    win._startup_update_timer.start(60_000)
+    win.hide()
+    app.processEvents()
+    assert win.isVisible() is False
+
+    exited_by_quit = [False]
+    timed_out = [False]
+
+    def _on_about_to_quit() -> None:
+        exited_by_quit[0] = True
+
+    def _on_timeout() -> None:
+        timed_out[0] = True
+        app.quit()
+
+    app.aboutToQuit.connect(_on_about_to_quit)
+    fallback_timer = QTimer()
+    fallback_timer.setSingleShot(True)
+    fallback_timer.timeout.connect(_on_timeout)
+
+    try:
+        QTimer.singleShot(30, win._quit_completely)
+        fallback_timer.start(1500)
+        app.exec()
+    finally:
+        fallback_timer.stop()
+        try:
+            app.aboutToQuit.disconnect(_on_about_to_quit)
+        except Exception:
+            pass
+
+    assert timed_out[0] is False
+    assert exited_by_quit[0] is True
+    assert win._is_closing is True
+    assert win._startup_update_timer.isActive() is False
+    assert win._tray_icon is None
+    assert win._tray_menu is None
+    assert win._had_lingering_workers is False
+
+
+def test_worker_manager_shutdown_cancels_queue_workers_and_detaches_stuck_threads() -> None:
+    """WorkerManager.shutdown() must cancel all active/update/queue/retired workers and report lingering threads safely."""
+    import threading
+    import time
+
+    from PySide6.QtCore import QObject
+
+    from music_toolbox.ui.worker_manager import WorkerManager
+
+    _get_app()
+    host = QObject()
+    mgr = WorkerManager(host)
+    started = threading.Event()
+    release = threading.Event()
+
+    def _cancellable(*, cancel_event: threading.Event) -> str:
+        started.set()
+        while not cancel_event.is_set():
+            time.sleep(0.01)
+        return "done"
+
+    mgr.launch(
+        _cancellable,
+        on_success=lambda _r: None,
+        on_error=lambda _e: None,
+        bind_cancel=True,
+        is_queue_job=True,
+    )
+    assert started.wait(timeout=1.0) is True
+    assert mgr.shutdown(active_timeout_ms=1000, retired_timeout_ms=500) is True
+
+    # Simulate a stuck network socket that ignores cancel_event past timeout
+    stuck_started = threading.Event()
+
+    def _stuck(*, cancel_event: threading.Event) -> str:
+        _ = cancel_event
+        stuck_started.set()
+        release.wait(timeout=3.0)
+        return "late"
+
+    _, stuck_worker = mgr.launch(
+        _stuck,
+        on_success=lambda _r: None,
+        on_error=lambda _e: None,
+        bind_cancel=True,
+    )
+    assert stuck_started.wait(timeout=1.0) is True
+    try:
+        assert mgr.shutdown(active_timeout_ms=50, retired_timeout_ms=50) is False
+        assert stuck_worker.parent() is None
+    finally:
+        release.set()
+        stuck_worker.wait(1000)
+

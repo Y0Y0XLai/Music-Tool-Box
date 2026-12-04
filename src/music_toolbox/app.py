@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 from io import BytesIO
 from pathlib import Path
 
@@ -27,6 +28,22 @@ from .ui.theme import (
 from .ui.win_chrome import bring_window_to_front
 
 APP_QSS = build_app_qss(is_dark=False)
+_LAST_EXIT_HAD_LINGERING_WORKERS = False
+
+
+def exit_process_cleanly(code: int) -> None:
+    """Exit desktop process cleanly, falling back to os._exit only if hung background threads survived teardown."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream is not None:
+                stream.flush()
+        except Exception:
+            pass
+    main_t = threading.main_thread()
+    has_non_daemon = any(t is not main_t and t.is_alive() and not t.daemon for t in threading.enumerate())
+    if _LAST_EXIT_HAD_LINGERING_WORKERS or has_non_daemon:
+        os._exit(int(code))
+    raise SystemExit(int(code))
 
 
 def _parse_smoke_args(args: list[str]) -> tuple[bool, Path | None]:
@@ -69,7 +86,10 @@ def main(argv: list[str] | None = None) -> int:
             guard.notify_existing()
             return 0
 
+    global _LAST_EXIT_HAD_LINGERING_WORKERS
+    _LAST_EXIT_HAD_LINGERING_WORKERS = False
     app: QApplication | None = None
+    win: MainWindow | None = None
     try:
         existing = QApplication.instance()
         app = existing if isinstance(existing, QApplication) else QApplication([sys.argv[0]])
@@ -141,11 +161,13 @@ def main(argv: list[str] | None = None) -> int:
             guard.install_wakeup_handler(app, win._restore_from_tray)
         win.show()
         bring_window_to_front(win)
-        return app.exec()
+        rc = app.exec()
+        _LAST_EXIT_HAD_LINGERING_WORKERS = bool(getattr(win, "_had_lingering_workers", False))
+        return rc
     finally:
         if guard is not None:
             guard.release(app)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    exit_process_cleanly(main())

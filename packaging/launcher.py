@@ -19,4 +19,12 @@ def _run() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(_run())
+    rc = _run()
+    try:
+        from music_toolbox.app import exit_process_cleanly
+
+        exit_process_cleanly(rc)
+    except SystemExit:
+        raise
+    except Exception:
+        raise SystemExit(rc)

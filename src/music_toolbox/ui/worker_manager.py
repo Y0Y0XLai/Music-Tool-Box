@@ -19,6 +19,7 @@ class WorkerManager:
         self.retired_workers: list[TaskWorker] = []
         self._queue_workers: set[TaskWorker] = set()
         self.job_seq: int = 0
+        self._update_seq: int = 0
         self._queue_job_seq: int | None = None
 
     def is_busy(self) -> bool:
@@ -135,9 +136,11 @@ class WorkerManager:
         if self.update_worker is not None and self.update_worker.isRunning():
             return None
 
+        self._update_seq += 1
+        seq = self._update_seq
         worker = TaskWorker(fn, *args, parent=self._parent)
-        worker.result_ready.connect(on_success)
-        worker.error_occurred.connect(on_error)
+        worker.result_ready.connect(lambda res, s=seq: s == self._update_seq and on_success(res))
+        worker.error_occurred.connect(lambda msg, s=seq: s == self._update_seq and on_error(msg))
 
         def _cleanup(w: TaskWorker = worker) -> None:
             if self.update_worker is w:
@@ -149,26 +152,45 @@ class WorkerManager:
         worker.start()
         return worker
 
-    def shutdown(self, *, active_timeout_ms: int = 1500, retired_timeout_ms: int = 1000) -> None:
-        """Cancel and join all active, update, and retired workers cleanly before window teardown."""
+    def shutdown(self, *, active_timeout_ms: int = 1500, retired_timeout_ms: int = 1000) -> bool:
+        """Cancel and join all active, update, queue, and retired workers cleanly before window teardown."""
         self.job_seq += 1
+        self._update_seq += 1
         self._queue_job_seq = None
 
-        if self.active_worker is not None:
-            if self.active_worker.isRunning():
-                self.active_worker.cancel()
-                self.active_worker.wait(active_timeout_ms)
-            self.active_worker = None
+        candidates: list[tuple[Any, int]] = []
+        seen: set[int] = set()
+        for worker, timeout_ms in (
+            [(self.active_worker, active_timeout_ms), (self.update_worker, retired_timeout_ms)]
+            + [(w, retired_timeout_ms) for w in list(self._queue_workers)]
+            + [(w, retired_timeout_ms) for w in list(self.retired_workers)]
+        ):
+            if worker is None or id(worker) in seen:
+                continue
+            seen.add(id(worker))
+            candidates.append((worker, timeout_ms))
 
-        if self.update_worker is not None:
-            if self.update_worker.isRunning():
-                self.update_worker.cancel()
-                self.update_worker.wait(retired_timeout_ms)
-            self.update_worker = None
+        # Signal cancellation to all workers first so they wind down concurrently
+        for worker, _timeout_ms in candidates:
+            try:
+                if worker.isRunning():
+                    worker.cancel()
+            except RuntimeError:
+                pass
 
-        for worker in list(self.retired_workers):
-            if worker.isRunning():
-                worker.cancel()
-                worker.wait(retired_timeout_ms)
+        all_stopped = True
+        for worker, timeout_ms in candidates:
+            try:
+                if worker.isRunning() and not worker.wait(timeout_ms):
+                    all_stopped = False
+                    # Detach parent so destroying MainWindow cannot abort Qt on a stuck network QThread
+                    if isinstance(worker, TaskWorker):
+                        worker.setParent(None)
+            except RuntimeError:
+                pass
+
+        self.active_worker = None
+        self.update_worker = None
         self.retired_workers.clear()
         self._queue_workers.clear()
+        return all_stopped

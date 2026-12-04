@@ -119,6 +119,8 @@ class MainWindow(
         self._suppress_editor_sync = False
         self._suppress_history_popup = False
         self._force_quit = False
+        self._is_closing = False
+        self._had_lingering_workers = False
         self._tray_notified_once = False
         self._tray_icon: QSystemTrayIcon | None = None
         self._tray_menu: QMenu | None = None
@@ -175,13 +177,16 @@ class MainWindow(
         self._sync_mode_ui()
         self._apply_theme()
 
+        self._startup_update_timer = QTimer(self)
+        self._startup_update_timer.setSingleShot(True)
+        self._startup_update_timer.timeout.connect(lambda: self.check_for_updates_async(silent=True))
         if (
             settings.check_update_on_startup
             and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
         ):
             repo_guess = resolve_update_repo(settings.github_repo, get_app_root())
             if repo_guess:
-                QTimer.singleShot(2500, lambda: self.check_for_updates_async(silent=True))
+                self._startup_update_timer.start(2500)
 
     # --- Worker Delegation Properties ---
 
@@ -447,6 +452,8 @@ class MainWindow(
         on_status: Callable[[str], None] | None = None,
     ) -> None:
         """Check GitHub Releases in a dedicated background thread without cancelling audio jobs."""
+        if self._is_closing:
+            return
         raw_repo = repo_override if repo_override is not None else self.settings.github_repo
         repo = resolve_update_repo(raw_repo, get_app_root())
         if not repo:
@@ -458,6 +465,8 @@ class MainWindow(
             return
 
         def _on_checked(res: Any) -> None:
+            if self._is_closing:
+                return
             has_upd, rel, msg = res
             if on_status is not None:
                 on_status(msg)
@@ -474,6 +483,8 @@ class MainWindow(
                 self.toast.show_toast(msg, level="info")
 
         def _on_check_err(err: str) -> None:
+            if self._is_closing:
+                return
             if on_status is not None:
                 on_status(f"檢查失敗：{err}")
             if not silent:
@@ -560,6 +571,12 @@ class MainWindow(
                     )
                 return
 
+        if self._is_closing:
+            super().closeEvent(event)
+            return
+        self._is_closing = True
+
+        self._startup_update_timer.stop()
         self._hide_search_history_popup()
         self._adaptive_theme_timer.stop()
         is_max = bool(self.isMaximized())
@@ -582,8 +599,21 @@ class MainWindow(
                 anim.stop()
                 setattr(self, anim_attr, None)
         self.audio_player.close()
-        self._workers.shutdown()
+        self._had_lingering_workers = not self._workers.shutdown()
         if self._tray_icon is not None:
             self._tray_icon.hide()
+            if hasattr(self._tray_icon, "setContextMenu"):
+                self._tray_icon.setContextMenu(None)
+            if hasattr(self._tray_icon, "deleteLater"):
+                self._tray_icon.deleteLater()
+            self._tray_icon = None
+        if self._tray_menu is not None:
+            self._tray_menu.close()
+            if hasattr(self._tray_menu, "deleteLater"):
+                self._tray_menu.deleteLater()
+            self._tray_menu = None
         self.pipeline.close()
         super().closeEvent(event)
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()

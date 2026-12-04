@@ -386,7 +386,8 @@ class UpdateDialog(ThemedDialog):
     def closeEvent(self, event: Any) -> None:
         if self._worker is not None and self._worker.isRunning():
             self._worker.cancel()
-            self._worker.wait(1500)
+            if not self._worker.wait(1500):
+                self._worker.setParent(None)
         super().closeEvent(event)
 
 

@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import bisect
+import queue
 import re
 import threading
 import time
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from difflib import SequenceMatcher
 from typing import Callable
 
@@ -728,13 +728,13 @@ def _run_source_stage(
         raise DownloadCancelledError("已取消")
 
     collected: list[tuple[Source, LyricResult]] = []
-    pool = ThreadPoolExecutor(max_workers=len(sources))
-    aborted = False
+    results_q: queue.Queue[list[tuple[Source, LyricResult]] | None] = queue.Queue()
+    remaining = len(sources)
     clean_verbatim_at: float | None = None
-    try:
-        pending = {
-            pool.submit(
-                _search_and_fetch_source,
+
+    def _worker(src: Source) -> None:
+        try:
+            batch = _search_and_fetch_source(
                 src,
                 clean_title,
                 artists,
@@ -748,35 +748,38 @@ def _run_source_stage(
                 50.0,
                 cancel_event,
             )
-            for src in sources
-        }
-        while pending:
-            if cancel_event is not None and cancel_event.is_set():
-                aborted = True
-                raise DownloadCancelledError("已取消")
-            done, pending = wait(pending, timeout=0.15, return_when=FIRST_COMPLETED)
-            for fut in done:
-                try:
-                    batch = fut.result()
-                except Exception:
-                    continue
-                if batch:
-                    collected.extend(batch)
-                    if clean_verbatim_at is None and any(
-                        res.is_verbatim and res.censor_count == 0 and res.match_score >= 80.0
-                        for _, res in batch
-                    ):
-                        clean_verbatim_at = time.monotonic()
-            if (
-                pending
-                and straggler_grace_sec is not None
-                and clean_verbatim_at is not None
-                and (time.monotonic() - clean_verbatim_at >= straggler_grace_sec)
-            ):
-                aborted = True
-                break
-    finally:
-        pool.shutdown(wait=not aborted, cancel_futures=True)
+            results_q.put(batch)
+        except Exception:
+            results_q.put(None)
+
+    # Use daemon threads instead of ThreadPoolExecutor so slow upstream servers never block process exit
+    for src in sources:
+        threading.Thread(target=_worker, args=(src,), name=f"LyricsFetch-{src.name}", daemon=True).start()
+
+    while remaining > 0:
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError("已取消")
+        try:
+            batch = results_q.get(timeout=0.15)
+        except queue.Empty:
+            batch = None
+        else:
+            remaining -= 1
+            if batch:
+                collected.extend(batch)
+                if clean_verbatim_at is None and any(
+                    res.is_verbatim and res.censor_count == 0 and res.match_score >= 80.0
+                    for _, res in batch
+                ):
+                    clean_verbatim_at = time.monotonic()
+
+        if (
+            remaining > 0
+            and straggler_grace_sec is not None
+            and clean_verbatim_at is not None
+            and (time.monotonic() - clean_verbatim_at >= straggler_grace_sec)
+        ):
+            break
 
     return collected
 
