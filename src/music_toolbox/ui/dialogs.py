@@ -260,20 +260,20 @@ class UpdateDialog(ThemedDialog):
         self.skip_btn = QPushButton("略過此版本")
         self.skip_btn.clicked.connect(self._handle_skip)
 
-        self.web_btn = QPushButton("發行說明")
-        self.web_btn.setVisible(bool(release.html_url))
+        self.web_btn = QPushButton("發行說明", footer)
         self.web_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(self.release.html_url)))
 
-        self.later_btn = QPushButton("稍後提醒")
+        self.later_btn = QPushButton("稍後提醒", footer)
         self.later_btn.clicked.connect(self.reject)
 
         self._can_auto_install = bool(release.asset_url) and self._is_frozen
-        self.install_btn = QPushButton("下載並安裝" if self._can_auto_install else "前往下載頁面")
+        self.install_btn = QPushButton("下載並安裝" if self._can_auto_install else "前往下載頁面", footer)
         self.install_btn.setObjectName("PrimaryButton")
         self.install_btn.clicked.connect(self._handle_install_or_cancel)
 
         foot.addWidget(self.skip_btn)
         foot.addWidget(self.web_btn)
+        self.web_btn.setVisible(bool(release.html_url))
         foot.addStretch(1)
         foot.addWidget(self.later_btn)
         foot.addWidget(self.install_btn)
@@ -438,10 +438,10 @@ class CloseConfirmDialog(ThemedDialog):
 
         if show_remember:
             vbox.addSpacing(2)
-        self.remember_cb = QCheckBox("不再提示")
+        self.remember_cb = QCheckBox("不再提示", body)
         self.remember_cb.setToolTip("可於設定中恢復提示")
-        self.remember_cb.setVisible(show_remember)
         vbox.addWidget(self.remember_cb)
+        self.remember_cb.setVisible(show_remember)
 
         root.addWidget(body, 1)
 

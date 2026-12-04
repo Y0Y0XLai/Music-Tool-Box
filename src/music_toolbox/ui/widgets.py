@@ -703,13 +703,13 @@ class FluxSearchBox(QFrame):
         row.setContentsMargins(8, 0, 8, 0)
         row.setSpacing(8)
 
-        self.icon_btn = QPushButton()
+        self.icon_btn = QPushButton(self)
         self.icon_btn.setObjectName("SearchBoxIconBtn")
         self.icon_btn.setFixedSize(20, 20)
         self.icon_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.icon_btn.setAccessibleName("執行搜尋")
 
-        self.edit = QLineEdit()
+        self.edit = QLineEdit(self)
         self.edit.setObjectName("SearchBoxInput")
         self.edit.setPlaceholderText(placeholder)
         self.edit.setAccessibleName(accessible_name)
@@ -717,15 +717,15 @@ class FluxSearchBox(QFrame):
         self.edit.textChanged.connect(self._sync_keycap)
         self.edit.installEventFilter(self)
 
-        self.keycap = QLabel(shortcut_hint)
+        self.keycap = QLabel(shortcut_hint, self)
         self.keycap.setObjectName("KeycapHint")
         self.keycap.setFixedHeight(20)
         self.keycap.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.keycap.setVisible(bool(shortcut_hint))
 
         row.addWidget(self.icon_btn)
         row.addWidget(self.edit, 1)
         row.addWidget(self.keycap)
+        self.keycap.setVisible(bool(shortcut_hint))
 
     def set_icon_color(self, color_hex: str) -> None:
         self.icon_btn.setIcon(make_icon("search", color_hex, size=16))

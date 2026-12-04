@@ -2,6 +2,11 @@
 
 本專案版本紀錄格式參考 [Keep a Changelog](https://keepachangelog.com/zh-TW/1.1.0/)。
 
+## [0.2.4] - 2026-12-04
+
+### 修正 (Fixed)
+- **消除啟動與開窗時瞬間閃現多個空白小視窗**：修正 `FluxSearchBox`（4 個分頁的快捷鍵標籤 `KeycapHint`）、`CloseConfirmDialog`（「不再提示」核取方塊）與 `UpdateDialog`（「發行說明」按鈕）在尚未掛載至父容器前即呼叫 `setVisible(True)` 導致 Windows 瞬間建立並閃現獨立頂層視窗的問題，並補上零閃現回歸測試。
+
 ## [0.2.3] - 2026-12-04
 
 ### 新增 (Added)

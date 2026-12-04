@@ -213,3 +213,66 @@ def test_worker_manager_shutdown_cancels_queue_workers_and_detaches_stuck_thread
         release.set()
         stuck_worker.wait(1000)
 
+
+def test_startup_and_dialogs_emit_zero_stray_toplevel_shows(tmp_path) -> None:
+    """Regression test: constructing MainWindow and all dialogs must never flash parentless top-level widgets."""
+    from PySide6.QtCore import QEvent, QObject
+    from PySide6.QtWidgets import QWidget
+
+    from music_toolbox.models import AppSettings, CloseBehavior
+    from music_toolbox.ui.dialogs import CloseConfirmDialog, GDCustomSourceDialog, UpdateDialog
+    from music_toolbox.ui.main_window import MainWindow
+    from music_toolbox.ui.settings_dialog import SettingsDialog
+    from music_toolbox.ui.widgets import CommandPaletteDialog, PaletteCommand
+    from music_toolbox.updater import ReleaseInfo
+
+    app = _get_app()
+    stray_shows: list[tuple[str, str]] = []
+
+    class _ShowWatcher(QObject):
+        def eventFilter(self, obj: QObject, ev: QEvent) -> bool:
+            if isinstance(obj, QWidget) and obj.isWindow() and ev.type() == QEvent.Type.Show:
+                stray_shows.append((type(obj).__name__, obj.objectName()))
+            return False
+
+    watcher = _ShowWatcher()
+    app.installEventFilter(watcher)
+    win: MainWindow | None = None
+    dialogs: list[QWidget] = []
+    try:
+        win = MainWindow(
+            settings=AppSettings(
+                output_dir=str(tmp_path / "out"),
+                close_behavior=CloseBehavior.EXIT,
+                check_update_on_startup=False,
+            ),
+            settings_path=tmp_path / "settings.json",
+            tasks_path=tmp_path / "tasks.json",
+        )
+        dialogs = [
+            SettingsDialog(win.settings, parent=win),
+            CloseConfirmDialog(win._palette, show_remember=True, parent=win),
+            UpdateDialog(
+                ReleaseInfo(
+                    version="9.9.9",
+                    tag_name="v9.9.9",
+                    title="Test",
+                    body="Notes",
+                    html_url="https://example.com/release",
+                    asset_name="pkg.zip",
+                    asset_url="https://example.com/pkg.zip",
+                ),
+                win._palette,
+                parent=win,
+            ),
+            GDCustomSourceDialog(["joox", "netease"], 999, win._palette, parent=win),
+            CommandPaletteDialog([PaletteCommand("Action", "Desc", "Ctrl+1", lambda: None)], parent=win),
+        ]
+        assert stray_shows == [], f"Unexpected top-level window flashes during __init__: {stray_shows}"
+    finally:
+        app.removeEventFilter(watcher)
+        for dlg in dialogs:
+            dlg.close()
+        if win is not None:
+            win._quit_completely()
+
