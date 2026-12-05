@@ -173,7 +173,7 @@
  from .widgets import (
      AutoFitTableColumns,
      ClipDrawerFrame,
-@@ -265,6 +266,12 @@
+@@ -265,10 +266,16 @@
          self.search_btn.setObjectName("PrimaryButton")
          self.search_btn.clicked.connect(self.trigger_search)
  
@@ -182,10 +182,14 @@
 +        self.search_mode_bar.import_json_requested.connect(self._prompt_import_gd_json)
 +        self.search_mode_bar.json_file_dropped.connect(self._import_gd_json_file)
 +
-+        gd_row.addWidget(self.search_mode_bar)
          gd_row.addWidget(self.gd_search_box)
          gd_row.addWidget(self.source_combo)
          gd_row.addWidget(self.gd_quality_combo)
+         gd_row.addWidget(self.search_btn)
++        gd_row.addWidget(self.search_mode_bar)
+         gd_row.addStretch(1)
+         self.mode_stack.addWidget(gd_page)
+ 
 @@ -826,7 +833,9 @@
          lyric_row2.addWidget(self.lyric_offset_spin, 0)
          right_layout.addLayout(lyric_row2)
@@ -340,3 +344,15 @@
          lyr_font = self.lyrics_edit.font()
          if lyr_font.pixelSize() != font_px:
              lyr_font.setPixelSize(font_px)
+--- a/src/music_toolbox/ui/inspector_controller.py
++++ b/src/music_toolbox/ui/inspector_controller.py
+@@ -300,6 +300,9 @@
+             if self._lyric_ts_cache is None:
+                 self._lyric_ts_cache = parse_lyric_timestamps(self.lyrics_edit.toPlainText())
+             self._highlight_lyric_line(find_active_lyric_line_from_index(self._lyric_ts_cache, pos_sec))
++            lview = getattr(self, "lyrics_view", None)
++            if lview is not None:
++                lview.set_playback_position(pos_sec)
+ 
+     def _highlight_lyric_line(self, line_idx: int | None) -> None:
+         if line_idx == self._last_highlighted_line:

@@ -353,6 +353,12 @@ class _QueueMixin:
             self._remove_queue_row(row)
 
     def _on_gd_queue_item_updated(self, idx: int, item: GDQueueItem) -> None:
+        real_idx = idx
+        if not (0 <= real_idx < len(self._gd_queue) and self._gd_queue[real_idx].task_id == item.task_id):
+            real_idx = next((i for i, it in enumerate(self._gd_queue) if it.task_id == item.task_id), -1)
+        if real_idx < 0:
+            return
+        idx = real_idx
         self._update_queue_row(idx, item)
         self._refresh_gd_queue_bar()
         total_q = max(1, len(self._gd_queue))
