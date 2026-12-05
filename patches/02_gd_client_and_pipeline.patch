@@ -231,7 +231,18 @@
  
              if wait_cb is not None and window_wait > 2.0:
                  now_m = time.monotonic()
-@@ -233,9 +363,10 @@
+@@ -118,8 +248,9 @@
+         cdn_client: httpx.Client | None = None,
+         max_cache_entries: int = 256,
+         max_cover_entries: int = 32,
++        rate_limit_state_path: Path | None = None,
+     ) -> None:
+-        self.rate_limiter = RateLimiter(min_interval_sec=min_interval_sec)
++        self.rate_limiter = RateLimiter(min_interval_sec=min_interval_sec, state_path=rate_limit_state_path)
+         self.cache_ttl_sec = cache_ttl_sec
+         self.url_cache_ttl_sec = min(float(cache_ttl_sec), max(1.0, float(url_cache_ttl_sec)))
+         self._max_cache_entries = max(16, int(max_cache_entries))
+@@ -233,9 +364,10 @@
                  return cached, True
  
          backoffs = (2.0, 5.0, 10.0)
@@ -243,7 +254,7 @@
              # Re-check cache in case a concurrent caller populated the same key while waiting
              if not bypass_cache:
                  cached = self._cache_get(cache_key)
-@@ -243,8 +374,15 @@
+@@ -243,8 +375,15 @@
                      return cached, True
              try:
                  resp = self.api_client.get(GD_API_URL, params=params)
@@ -261,7 +272,7 @@
                      continue
                  resp.raise_for_status()
                  data = resp.json()
-@@ -253,13 +391,21 @@
+@@ -253,13 +392,21 @@
              except (httpx.TimeoutException, httpx.TransportError) as exc:
                  last_exc = exc
                  if attempt < len(backoffs):
@@ -286,7 +297,7 @@
                      continue
                  raise
  
-@@ -267,6 +413,25 @@
+@@ -267,6 +414,25 @@
              raise last_exc
          raise RuntimeError("GD API request failed unexpectedly")
  
@@ -312,7 +323,7 @@
      def _request_json(
          self,
          params: dict[str, Any],
-@@ -345,6 +510,54 @@
+@@ -345,6 +511,54 @@
              )
          return tracks
  
@@ -367,7 +378,7 @@
      def search_sources(
          self,
          keyword: str,
-@@ -726,36 +939,53 @@
+@@ -726,36 +940,53 @@
              raise
  
      @staticmethod
@@ -443,7 +454,7 @@
              return CoverArt(data=raw, mime=mime, width=width, height=height, source_url=url)
          except Exception:
              return None
-@@ -766,14 +996,22 @@
+@@ -766,14 +997,22 @@
          pic_id: str,
          cancel_event: threading.Event | None = None,
          wait_cb: Callable[[float], None] | None = None,
@@ -467,7 +478,7 @@
  
          try:
              data = self._request_json(
-@@ -794,19 +1032,23 @@
+@@ -794,19 +1033,23 @@
          if not base_url:
              return None
  
@@ -507,7 +518,19 @@
  from .gd_client import DownloadCancelledError, GDClient
  from .lyrics_service import fetch_best_lyrics
  from .matcher import is_same_song, score_gd_candidate, select_best_audio_candidate
-@@ -491,10 +492,19 @@
+@@ -182,7 +183,10 @@
+         gd_client: GDClient | None = None,
+     ) -> None:
+         self.settings = settings or AppSettings()
+-        self.gd_client = gd_client or GDClient(min_interval_sec=self.settings.gd_min_interval_sec)
++        self.gd_client = gd_client or GDClient(
++            min_interval_sec=self.settings.gd_min_interval_sec,
++            rate_limit_state_path=Path(tempfile.gettempdir()) / "music_toolbox_rate_limit.json",
++        )
+ 
+     def update_settings(self, settings: AppSettings) -> None:
+         self.settings = settings
+@@ -491,10 +495,19 @@
          status_cb: Callable[[str], None] | None = None,
          cancel_event: threading.Event | None = None,
      ) -> TrackBundle:
@@ -530,3 +553,50 @@
  
          wait_cb = (
              (lambda sec: status_cb(f"GD API 達頻率限制，等待 {int(sec)} 秒後自動繼續..."))
+@@ -639,20 +652,39 @@
+         only_indices: set[int] | None = None,
+     ) -> tuple[int, int]:
+         """Sequentially resolve hi-res streams, fetch lyrics, download, and embed each queued GD track."""
+-        targets = [
+-            (idx, item)
+-            for idx, item in enumerate(queue_items)
+-            if (idx in only_indices if only_indices is not None else not item.status.startswith("已完成"))
+-        ]
+-        total = len(targets)
++        allowed_ids: set[str] | None = (
++            {queue_items[i].task_id for i in only_indices if 0 <= i < len(queue_items)}
++            if only_indices is not None
++            else None
++        )
++        processed_ids: set[str] = set()
+         ok = 0
+         failed = 0
++        pos = -1
+         tracker = SpeedTracker()
+ 
++        def _next_target() -> tuple[int, GDQueueItem] | None:
++            for cur_idx, cur_item in enumerate(list(queue_items)):
++                if cur_item.task_id in processed_ids:
++                    continue
++                if allowed_ids is not None:
++                    if cur_item.task_id in allowed_ids:
++                        return cur_idx, cur_item
++                elif not cur_item.status.startswith("已完成") and not cur_item.status.startswith("已跳過"):
++                    return cur_idx, cur_item
++            return None
++
+         try:
+-            for pos, (idx, item) in enumerate(targets):
++            while True:
+                 if cancel_event is not None and cancel_event.is_set():
+                     break
++                nxt = _next_target()
++                if nxt is None:
++                    break
++                idx, item = nxt
++                processed_ids.add(item.task_id)
++                pos += 1
++                total = max(pos + 1, sum(1 for it in queue_items if not it.status.startswith("已完成") and not it.status.startswith("已跳過")) + pos)
+                 item.status = "處理中..."
+                 item.error = ""
+                 item.progress = 3
